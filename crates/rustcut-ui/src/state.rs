@@ -1,0 +1,495 @@
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use rustcut_core::{
+    CaptionAnimationStyle, ClipId, ColorGrade, CommandHistory, MediaId, Project, TimeUs,
+    TransitionCategory, TransitionId, TransitionKind, VfxKind,
+};
+use rustcut_media::{ExportSettings, MediaDecoder};
+use rustcut_render::RenderEngine;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserTab {
+    Media,
+    Audio,
+    Text,
+    Captions,
+    Effects,
+    Transitions,
+    Filters,
+    Adjustment,
+}
+
+impl BrowserTab {
+    pub const ALL: [BrowserTab; 8] = [
+        BrowserTab::Media,
+        BrowserTab::Audio,
+        BrowserTab::Text,
+        BrowserTab::Captions,
+        BrowserTab::Effects,
+        BrowserTab::Transitions,
+        BrowserTab::Filters,
+        BrowserTab::Adjustment,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BrowserTab::Media => "Media",
+            BrowserTab::Audio => "Audio",
+            BrowserTab::Text => "Text",
+            BrowserTab::Captions => "Captions",
+            BrowserTab::Effects => "Effects",
+            BrowserTab::Transitions => "Transitions",
+            BrowserTab::Filters => "Filters",
+            BrowserTab::Adjustment => "Adjustment",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoInspectorTab {
+    Basic,
+    Mask,
+    Cutout,
+    Speed,
+    Animation,
+    Color,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextInspectorTab {
+    Style,
+    Bubble,
+    Animation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Selection {
+    None,
+    Clip(ClipId),
+    Transition(TransitionId),
+}
+
+#[derive(Debug, Clone)]
+pub enum DragPayload {
+    Media(MediaId),
+    Transition(TransitionKind),
+    Vfx(VfxKind),
+    FilterPreset(String, ColorGrade),
+    TextPreset(String),
+    AdjustmentLayer,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ExportJobStatus {
+    pub running: bool,
+    pub progress: f32,
+    pub message: String,
+    pub finished_ok: Option<bool>,
+}
+
+pub struct EditorState {
+    pub project: Project,
+    pub history: CommandHistory,
+    pub project_path: Option<PathBuf>,
+    pub auto_save_label: String,
+    pub status_message: String,
+
+    // Playback & Transport
+    pub playhead_us: TimeUs,
+    pub is_playing: bool,
+    pub shuttle_speed: f32,
+    pub last_frame_time: Option<f64>,
+
+    // Navigation & Selection
+    pub selection: Selection,
+    pub browser_tab: BrowserTab,
+    pub video_inspector_tab: VideoInspectorTab,
+    pub text_inspector_tab: TextInspectorTab,
+
+    // Searchable 7-category transitions filter
+    pub transition_search: String,
+    pub transition_category: Option<TransitionCategory>,
+
+    // Drag-and-drop payload from browser -> timeline
+    pub drag_payload: Option<DragPayload>,
+
+    // Timeline UI controls
+    pub timeline_px_per_sec: f32,
+    pub timeline_scroll_x: f32,
+    pub blade_tool_active: bool,
+    pub dragging_clip_id: Option<ClipId>,
+    pub dragging_clip_orig_start: TimeUs,
+    pub dragging_clip_snapshot: Option<Project>,
+
+    // Viewport gizmo & color scopes state
+    pub gizmo_snap_x: bool,
+    pub gizmo_snap_y: bool,
+    pub gizmo_drag_snapshot: Option<Project>,
+    pub show_rgb_scopes: bool,
+    pub rgb_histogram: ([f32; 64], [f32; 64], [f32; 64]),
+
+    // Modals & Inputs
+    pub show_import_modal: bool,
+    pub import_path_buf: String,
+    pub show_capcut_modal: bool,
+    pub capcut_path_buf: String,
+    pub show_project_io_modal: bool,
+    pub project_io_path_buf: String,
+    pub show_export_modal: bool,
+    pub export_settings: ExportSettings,
+    pub export_job: Arc<Mutex<ExportJobStatus>>,
+
+    // Captions settings
+    pub caption_model_path: String,
+    pub caption_script_text: String,
+    pub caption_style: CaptionAnimationStyle,
+    pub caption_status: String,
+
+    // LUT quick input
+    pub lut_path_input: String,
+
+    // GPU Render & Media Decode
+    pub render_engine: Option<RenderEngine>,
+    pub gpu_label: String,
+    pub media_decoder: MediaDecoder,
+    pub preview_texture: Option<egui::TextureHandle>,
+    pub preview_dirty: bool,
+    pub last_preview_time_us: TimeUs,
+}
+
+impl EditorState {
+    pub fn new() -> Self {
+        let project = Project::demo_project();
+        let first_clip = project
+            .timeline
+            .tracks
+            .first()
+            .and_then(|t| t.clips.first())
+            .map(|c| Selection::Clip(c.id))
+            .unwrap_or(Selection::None);
+
+        let (render_engine, gpu_label) = match RenderEngine::new_headless() {
+            Ok(eng) => {
+                let label = eng.adapter_summary();
+                (Some(eng), label)
+            }
+            Err(e) => (None, format!("GPU Unavailable ({e})")),
+        };
+
+        let mut export_settings = ExportSettings::default();
+        export_settings.aspect_ratio = project.aspect_ratio;
+        export_settings.resolution = project.resolution;
+
+        Self {
+            project,
+            history: CommandHistory::default(),
+            project_path: None,
+            auto_save_label: "Auto-saved".to_string(),
+            status_message: "Ready — RustCut Studio".to_string(),
+            playhead_us: 1_000_000,
+            is_playing: false,
+            shuttle_speed: 1.0,
+            last_frame_time: None,
+            selection: first_clip,
+            browser_tab: BrowserTab::Transitions,
+            video_inspector_tab: VideoInspectorTab::Basic,
+            text_inspector_tab: TextInspectorTab::Style,
+            transition_search: String::new(),
+            transition_category: None,
+            drag_payload: None,
+            timeline_px_per_sec: 110.0,
+            timeline_scroll_x: 0.0,
+            blade_tool_active: false,
+            dragging_clip_id: None,
+            dragging_clip_orig_start: 0,
+            dragging_clip_snapshot: None,
+            gizmo_snap_x: false,
+            gizmo_snap_y: false,
+            gizmo_drag_snapshot: None,
+            show_rgb_scopes: false,
+            rgb_histogram: ([0.0; 64], [0.0; 64], [0.0; 64]),
+            show_import_modal: false,
+            import_path_buf: String::new(),
+            show_capcut_modal: false,
+            capcut_path_buf: String::new(),
+            show_project_io_modal: false,
+            project_io_path_buf: "project.rustcut".to_string(),
+            show_export_modal: false,
+            export_settings,
+            export_job: Arc::new(Mutex::new(ExportJobStatus::default())),
+            caption_model_path: String::new(),
+            caption_script_text: "Welcome to RustCut Studio! Native Rust GPU video editing."
+                .to_string(),
+            caption_style: CaptionAnimationStyle::PopInHighlight,
+            caption_status: "Ready to generate word-timed captions".to_string(),
+            lut_path_input: String::new(),
+            render_engine,
+            gpu_label,
+            media_decoder: MediaDecoder::default(),
+            preview_texture: None,
+            preview_dirty: true,
+            last_preview_time_us: -1,
+        }
+    }
+
+    pub fn mark_modified(&mut self) {
+        self.preview_dirty = true;
+        self.auto_save_label = if self.history.is_dirty() {
+            "Unsaved changes".to_string()
+        } else {
+            "Auto-saved".to_string()
+        };
+    }
+
+    /// Filters all 42 transitions by current search query and selected category.
+    pub fn filtered_transitions(&self) -> Vec<TransitionKind> {
+        let query = self.transition_search.trim().to_ascii_lowercase();
+        TransitionKind::ALL
+            .into_iter()
+            .filter(|kind| {
+                if let Some(cat) = self.transition_category {
+                    if kind.category() != cat {
+                        return false;
+                    }
+                }
+                if query.is_empty() {
+                    return true;
+                }
+                kind.display_name().to_ascii_lowercase().contains(&query)
+                    || kind
+                        .category()
+                        .label()
+                        .to_ascii_lowercase()
+                        .contains(&query)
+            })
+            .collect()
+    }
+
+    pub fn split_at_playhead(&mut self) {
+        let target_clip = match self.selection {
+            Selection::Clip(id) => Some(id),
+            _ => self
+                .project
+                .timeline
+                .tracks
+                .iter()
+                .flat_map(|t| t.clips.iter())
+                .find(|c| c.contains_time(self.playhead_us))
+                .map(|c| c.id),
+        };
+        if let Some(clip_id) = target_clip {
+            let t = self.playhead_us;
+            let mut new_right = None;
+            if self
+                .history
+                .execute("Blade Split", &mut self.project, |p| {
+                    if let Some((_, right_id)) = p.timeline.blade_split(clip_id, t) {
+                        new_right = Some(right_id);
+                        true
+                    } else {
+                        false
+                    }
+                })
+            {
+                if let Some(rid) = new_right {
+                    self.selection = Selection::Clip(rid);
+                }
+                self.status_message = "Split clip at playhead".to_string();
+                self.mark_modified();
+            }
+        }
+    }
+
+    pub fn insert_freeze_frame_at_playhead(&mut self) {
+        let target_clip = match self.selection {
+            Selection::Clip(id) => Some(id),
+            _ => self
+                .project
+                .timeline
+                .tracks
+                .iter()
+                .flat_map(|t| t.clips.iter())
+                .find(|c| c.contains_time(self.playhead_us))
+                .map(|c| c.id),
+        };
+        if let Some(clip_id) = target_clip {
+            let t = self.playhead_us;
+            let mut created = None;
+            if self
+                .history
+                .execute("Insert Freeze Frame", &mut self.project, |p| {
+                    created = p.timeline.insert_freeze_frame(clip_id, t, 2_000_000);
+                    created.is_some()
+                })
+            {
+                if let Some(fid) = created {
+                    self.selection = Selection::Clip(fid);
+                }
+                self.status_message = "Inserted 2.0s Freeze Frame".to_string();
+                self.mark_modified();
+            }
+        }
+    }
+
+    pub fn duplicate_selected_clip(&mut self) {
+        if let Selection::Clip(clip_id) = self.selection {
+            let mut dup_id = None;
+            if self
+                .history
+                .execute("Duplicate Clip", &mut self.project, |p| {
+                    dup_id = p.timeline.duplicate_clip(clip_id);
+                    dup_id.is_some()
+                })
+            {
+                if let Some(id) = dup_id {
+                    self.selection = Selection::Clip(id);
+                }
+                self.status_message = "Duplicated clip".to_string();
+                self.mark_modified();
+            }
+        }
+    }
+
+    pub fn trim_start_to_playhead(&mut self) {
+        if let Selection::Clip(clip_id) = self.selection {
+            let t = self.playhead_us;
+            if self
+                .history
+                .execute("Trim Start to Playhead (Q)", &mut self.project, |p| {
+                    p.timeline.trim_start_to_playhead(clip_id, t)
+                })
+            {
+                self.status_message = "Trimmed clip start to playhead".to_string();
+                self.mark_modified();
+            }
+        }
+    }
+
+    pub fn trim_end_to_playhead(&mut self) {
+        if let Selection::Clip(clip_id) = self.selection {
+            let t = self.playhead_us;
+            if self
+                .history
+                .execute("Trim End to Playhead (W)", &mut self.project, |p| {
+                    p.timeline.trim_end_to_playhead(clip_id, t)
+                })
+            {
+                self.status_message = "Trimmed clip end to playhead".to_string();
+                self.mark_modified();
+            }
+        }
+    }
+
+    pub fn toggle_marker_at_playhead(&mut self) {
+        let t = self.playhead_us;
+        let idx = self.project.timeline.markers.len() + 1;
+        let mut added = false;
+        self.history
+            .execute("Toggle Marker", &mut self.project, |p| {
+                added = p.timeline.toggle_marker(t, format!("M{idx}"));
+                true
+            });
+        self.status_message = if added {
+            format!("Added marker M{idx}")
+        } else {
+            "Removed marker at playhead".to_string()
+        };
+        self.mark_modified();
+    }
+
+    pub fn delete_selected(&mut self, ripple: bool) {
+        match self.selection {
+            Selection::Clip(clip_id) => {
+                let label = if ripple { "Ripple Delete Clip" } else { "Delete Clip" };
+                if self.history.execute(label, &mut self.project, |p| {
+                    p.timeline.delete_clip(clip_id, ripple)
+                }) {
+                    self.selection = Selection::None;
+                    self.status_message = label.to_string();
+                    self.mark_modified();
+                }
+            }
+            Selection::Transition(tr_id) => {
+                if self
+                    .history
+                    .execute("Remove Transition", &mut self.project, |p| {
+                        p.timeline
+                            .tracks
+                            .iter_mut()
+                            .any(|t| t.remove_transition(tr_id))
+                    })
+                {
+                    self.selection = Selection::None;
+                    self.status_message = "Removed transition".to_string();
+                    self.mark_modified();
+                }
+            }
+            Selection::None => {}
+        }
+    }
+
+    pub fn apply_transition_to_nearest_junction(&mut self, kind: TransitionKind) {
+        // If a transition is currently selected, replace its kind
+        if let Selection::Transition(tr_id) = self.selection {
+            if self.history.execute(
+                format!("Set Transition: {}", kind.display_name()),
+                &mut self.project,
+                |p| {
+                    if let Some((_, tr)) = p.timeline.find_transition_mut(tr_id) {
+                        tr.kind = kind;
+                        true
+                    } else {
+                        false
+                    }
+                },
+            ) {
+                self.status_message = format!("Applied {}", kind.display_name());
+                self.mark_modified();
+                return;
+            }
+        }
+
+        // Otherwise attach to the junction closest to the playhead on the main track (or any track)
+        let mut best: Option<(rustcut_core::TrackId, ClipId, ClipId, i64)> = None;
+        for track in &self.project.timeline.tracks {
+            for (l, r, jt) in track.adjacent_junctions() {
+                let dist = (jt - self.playhead_us).abs();
+                if best.is_none_or(|b| dist < b.3) {
+                    best = Some((track.id, l, r, dist));
+                }
+            }
+        }
+
+        if let Some((track_id, l, r, _)) = best {
+            let mut created_id = None;
+            if self.history.execute(
+                format!("Add Transition: {}", kind.display_name()),
+                &mut self.project,
+                |p| {
+                    if let Some(track) = p.timeline.track_mut(track_id) {
+                        created_id = Some(track.set_transition(l, r, kind, 500_000));
+                        true
+                    } else {
+                        false
+                    }
+                },
+            ) {
+                if let Some(tid) = created_id {
+                    self.selection = Selection::Transition(tid);
+                }
+                self.status_message = format!("Added {} transition", kind.display_name());
+                self.mark_modified();
+            }
+        } else {
+            self.status_message =
+                "Place two adjacent clips on a track to attach a transition".to_string();
+        }
+    }
+}
+
+impl Default for EditorState {
+    fn default() -> Self {
+        Self::new()
+    }
+}

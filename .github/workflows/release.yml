@@ -1,0 +1,157 @@
+name: Release (Windows & Linux)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ${{ matrix.target_name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target_name: linux-x86_64
+            bin_name: rustcut
+            archive_ext: tar.gz
+          - os: windows-latest
+            target_name: windows-x86_64
+            bin_name: rustcut.exe
+            archive_ext: zip
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libfontconfig1-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxi-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libgl1-mesa-dev
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --bin rustcut
+
+      - name: Package Linux release archive
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          ARCHIVE="rustcut-${TAG}-${{ matrix.target_name }}.tar.gz"
+          mkdir -p dist/stage
+          cp target/release/rustcut dist/stage/rustcut
+          cp README.md LICENSE dist/stage/
+          chmod +x dist/stage/rustcut
+          tar -C dist/stage -czf "dist/${ARCHIVE}" rustcut README.md LICENSE
+          (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          ls -lh dist/
+
+      - name: Package Windows release archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $archive = "rustcut-$tag-${{ matrix.target_name }}.zip"
+          New-Item -ItemType Directory -Force -Path dist\stage | Out-Null
+          Copy-Item target\release\rustcut.exe dist\stage\rustcut.exe
+          Copy-Item README.md dist\stage\README.md
+          Copy-Item LICENSE dist\stage\LICENSE
+          Compress-Archive -Path dist\stage\* -DestinationPath "dist\$archive" -Force
+          $hash = (Get-FileHash -Algorithm SHA256 "dist\$archive").Hash.ToLower()
+          "$hash  $archive" | Out-File -Encoding ascii "dist\$archive.sha256"
+          Get-ChildItem dist\
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustcut-${{ matrix.target_name }}
+          path: |
+            dist/rustcut-*.*
+            !dist/stage/**
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: RustCut ${{ steps.meta.outputs.tag }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          body: |
+            ## RustCut ${{ steps.meta.outputs.tag }} — Native Rust Nonlinear Video Editor
+
+            ### Highlights
+            - **CapCut-Style Dark Studio UI** (`eframe 0.38` / `egui 0.38`) with 4-zone layout, bounding-box transform gizmos, Live RGB Histogram Scopes HUD, and magnetic multi-track timeline
+            - **60 GPU WGSL Transitions across 8 Categories** (`wgpu 31` Vulkan on Linux; Vulkan + DX12 on Windows)
+            - **GPU Clip Masks** (7 shapes with feather & invert), **12 GPU VFX Shaders** (including Chroma Key), 13-parameter Color Grading + `.cube` 3D LUTs, and 8 Blend Modes
+            - **Hardware-Accelerated Export** (`h264_nvenc` / `hevc_nvenc` with automatic `libx264` fallback) and 1-click platform presets (TikTok/Reels, YouTube 4K/1080p, IG Feed)
+            - **CapCut `draft_content.json` Importer**, Freeze Frame, Reverse Playback, Velocity Ramps, Timeline Markers, and `.rustcut` JSON/MessagePack project files
+
+            ### Downloads
+            - **Linux (`x86_64`)**: `rustcut-${{ steps.meta.outputs.tag }}-linux-x86_64.tar.gz` (requires Vulkan + `ffmpeg`/`ffprobe` in PATH)
+            - **Windows (`x86_64`)**: `rustcut-${{ steps.meta.outputs.tag }}-windows-x86_64.zip` (requires Vulkan or DX12 GPU + `ffmpeg.exe`/`ffprobe.exe` in PATH)
+          files: |
+            artifacts/*

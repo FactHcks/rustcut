@@ -1,0 +1,27 @@
+[package]
+name = "rustcut-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rustcut"
+path = "src/main.rs"
+
+[features]
+default = []
+captions = ["rustcut-captions/captions"]
+
+[dependencies]
+anyhow.workspace = true
+eframe.workspace = true
+egui.workspace = true
+env_logger.workspace = true
+log.workspace = true
+rustcut-captions.workspace = true
+rustcut-core.workspace = true
+rustcut-media.workspace = true
+rustcut-render.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true

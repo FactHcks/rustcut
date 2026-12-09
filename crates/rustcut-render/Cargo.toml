@@ -1,0 +1,19 @@
+[package]
+name = "rustcut-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+glam.workspace = true
+image.workspace = true
+log.workspace = true
+pollster.workspace = true
+rustcut-core.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "vulkan", "dx12", "wgsl"] }

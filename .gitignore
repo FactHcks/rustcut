@@ -1,0 +1,10 @@
+/target/
+**/*.rs.bk
+*.pdb
+*.mp4
+*.mkv
+*.mov
+*.wav
+*.rustcut
+.DS_Store
+Thumbs.db

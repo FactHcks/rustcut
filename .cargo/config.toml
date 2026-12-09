@@ -1,0 +1,21 @@
+[build]
+jobs = 4
+
+[profile.dev]
+codegen-units = 16
+debug = "line-tables-only"
+
+[profile.test]
+codegen-units = 16
+debug = "line-tables-only"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+strip = "symbols"
+
+# Note: Neither `mold` nor `lld` was detected on this machine.
+# If you install `mold` (`sudo pacman -S mold`), uncomment below for faster linking:
+# [target.x86_64-unknown-linux-gnu]
+# rustflags = ["-C", "link-arg=-fuse-ld=mold"]
