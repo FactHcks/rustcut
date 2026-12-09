@@ -44,25 +44,51 @@ impl RgbaFrame {
         }
     }
 
-    /// Generates a rich procedural gradient + subtle grid frame for synthetic/demo clips.
+    /// Generates a cinematic atmospheric studio frame with soft bokeh glow & vignette
+    /// for synthetic/demo clips when no file is on disk.
     pub fn synthetic_clip(width: u32, height: u32, base_rgba: [u8; 4], time_sec: f32) -> Self {
         let mut data = vec![0u8; (width * height * 4) as usize];
-        let phase = time_sec * 1.4;
+        let phase = time_sec * 0.9;
+        let aspect = width as f32 / height.max(1) as f32;
         let br = base_rgba[0] as f32 / 255.0;
         let bg = base_rgba[1] as f32 / 255.0;
         let bb = base_rgba[2] as f32 / 255.0;
+
+        // Soft drifting cinematic light orbs (aspect-corrected circular glow)
+        let orb1 = [0.28 + 0.12 * phase.sin(), 0.36 + 0.08 * (phase * 0.7).cos()];
+        let orb2 = [0.74 - 0.10 * (phase * 0.8).cos(), 0.62 + 0.09 * phase.sin()];
+        let orb3 = [0.52 + 0.16 * (phase * 0.5).sin(), 0.25 + 0.06 * phase.cos()];
 
         for y in 0..height {
             let v = y as f32 / height.max(1) as f32;
             for x in 0..width {
                 let u = x as f32 / width.max(1) as f32;
-                let wave = 0.5 + 0.5 * ((u * 5.0 + phase).sin() * (v * 3.5 - phase * 0.7).cos());
-                let radial = 1.0 - ((u - 0.5).hypot(v - 0.5) * 0.95).clamp(0.0, 0.75);
-                let accent = ((u - 0.5 + 0.25 * phase.sin()).hypot(v - 0.5) < 0.16) as i32 as f32;
 
-                let r = (br * (0.45 + 0.55 * wave) * radial + accent * 0.25).clamp(0.0, 1.0);
-                let g = (bg * (0.45 + 0.55 * (1.0 - v * 0.4)) * radial + accent * 0.35).clamp(0.0, 1.0);
-                let b = (bb * (0.5 + 0.5 * u) * radial + accent * 0.38).clamp(0.0, 1.0);
+                // Deep cinematic twilight gradient
+                let top_mix = 1.0 - v;
+                let mut r = br * (0.14 + 0.38 * top_mix) + 0.03;
+                let mut g = bg * (0.18 + 0.42 * (0.6 * top_mix + 0.4 * u)) + 0.03;
+                let mut b = bb * (0.24 + 0.46 * (0.5 + 0.5 * u)) + 0.05;
+
+                // Smooth aspect-corrected radial bokeh blooms
+                let d1 = ((u - orb1[0]) * aspect).hypot(v - orb1[1]);
+                let d2 = ((u - orb2[0]) * aspect).hypot(v - orb2[1]);
+                let d3 = ((u - orb3[0]) * aspect).hypot(v - orb3[1]);
+
+                let glow1 = (-d1 * d1 * 6.0).exp() * 0.42;
+                let glow2 = (-d2 * d2 * 5.0).exp() * 0.36;
+                let glow3 = (-d3 * d3 * 9.0).exp() * 0.28;
+
+                r += glow1 * (0.2 + br * 0.8) + glow2 * 0.35 + glow3 * 0.15;
+                g += glow1 * (0.65 + bg * 0.35) + glow2 * 0.22 + glow3 * 0.75;
+                b += glow1 * 0.85 + glow2 * (0.55 + bb * 0.45) + glow3 * 0.90;
+
+                // Subtle horizon light band + vignette
+                let horizon = (-((v - 0.68) * 7.5).powi(2)).exp() * 0.10;
+                let vig = (1.0 - ((u - 0.5).hypot(v - 0.5) * 1.15).powi(2) * 0.45).clamp(0.35, 1.0);
+                r = ((r + horizon) * vig).clamp(0.0, 1.0);
+                g = ((g + horizon * 1.1) * vig).clamp(0.0, 1.0);
+                b = ((b + horizon * 1.2) * vig).clamp(0.0, 1.0);
 
                 let idx = ((y * width + x) * 4) as usize;
                 data[idx] = (r * 255.0) as u8;

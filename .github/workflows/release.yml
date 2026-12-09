@@ -144,11 +144,11 @@ jobs:
             ## RustCut ${{ steps.meta.outputs.tag }} — Native Rust Nonlinear Video Editor
 
             ### Highlights
-            - **CapCut-Style Dark Studio UI** (`eframe 0.38` / `egui 0.38`) with 4-zone layout, bounding-box transform gizmos, Live RGB Histogram Scopes HUD, and magnetic multi-track timeline
-            - **60 GPU WGSL Transitions across 8 Categories** (`wgpu 31` Vulkan on Linux; Vulkan + DX12 on Windows)
-            - **GPU Clip Masks** (7 shapes with feather & invert), **12 GPU VFX Shaders** (including Chroma Key), 13-parameter Color Grading + `.cube` 3D LUTs, and 8 Blend Modes
+            - **Redesigned CapCut / DaVinci Studio UI** (`eframe 0.38` / `egui 0.38`): Deep layered dark surfaces, custom vector Painter icons, vertical left icon rail, procedural animated transition/VFX preview thumbnails, floating pill transport bar, collapsible inspector cards with pill scrubbers & reset dots, edge trim handles, and crisp DAW audio waveform bars
+            - **Multi-GB / 13 GB+ Clip Performance Engine**: 100% non-blocking background `AsyncMediaDecoder` with persistent streaming `ffmpeg` pipe, latest-wins scrub coalescing, 6-frame lookahead prefetch, 64 KB constant-RAM background waveform streaming, and 1-click 540p short-GOP NVENC editing proxies
+            - **60 GPU WGSL Transitions across 8 Categories** (`wgpu 31` Vulkan on Linux; Vulkan + DX12 on Windows) + **GPU Clip Masks** (7 shapes with feather & invert), **12 GPU VFX Shaders**, 13-parameter Color Grading + `.cube` 3D LUTs, and anti-aliased TrueType title rendering
             - **Hardware-Accelerated Export** (`h264_nvenc` / `hevc_nvenc` with automatic `libx264` fallback) and 1-click platform presets (TikTok/Reels, YouTube 4K/1080p, IG Feed)
-            - **CapCut `draft_content.json` Importer**, Freeze Frame, Reverse Playback, Velocity Ramps, Timeline Markers, and `.rustcut` JSON/MessagePack project files
+            - **CapCut `draft_content.json` Importer**, Freeze Frame, Reverse Playback, Velocity Ramps, Timeline Markers, Live RGB Scopes HUD, and `.rustcut` JSON/MessagePack project files
 
             ### Downloads
             - **Linux (`x86_64`)**: `rustcut-${{ steps.meta.outputs.tag }}-linux-x86_64.tar.gz` (requires Vulkan + `ffmpeg`/`ffprobe` in PATH)

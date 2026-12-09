@@ -5,7 +5,7 @@ use crate::browser::draw_browser_panel;
 use crate::export_modal::draw_modals;
 use crate::inspector::draw_inspector_panel;
 use crate::state::EditorState;
-use crate::theme::{apply_capcut_theme, BG_PANEL, BG_ROOT, BORDER_SUBTLE};
+use crate::theme::{apply_capcut_theme, BG_BASE, BG_PANEL, BORDER_SUBTLE};
 use crate::timeline_ui::draw_timeline_panel;
 use crate::top_bar::draw_top_bar;
 use crate::viewport::draw_viewport_panel;
@@ -30,13 +30,11 @@ impl RustCutApp {
         let max_t = self.state.project.timeline.duration_us();
 
         ctx.input(|i| {
-            // Space: Play / Pause
             if i.key_pressed(Key::Space) {
                 self.state.is_playing = !self.state.is_playing;
                 self.state.shuttle_speed = 1.0;
                 self.state.last_frame_time = None;
             }
-            // J / K / L Shuttle
             if i.key_pressed(Key::J) {
                 self.state.is_playing = true;
                 self.state.shuttle_speed = if self.state.shuttle_speed < 0.0 {
@@ -58,7 +56,6 @@ impl RustCutApp {
                     1.0
                 };
             }
-            // Frame step
             if i.key_pressed(Key::ArrowLeft) {
                 self.state.playhead_us = (self.state.playhead_us - frame_us).max(0);
                 self.state.is_playing = false;
@@ -69,13 +66,11 @@ impl RustCutApp {
                 self.state.is_playing = false;
                 self.state.preview_dirty = true;
             }
-            // Ctrl+B instant split, B blade toggle
             if i.modifiers.matches_logically(Modifiers::COMMAND) && i.key_pressed(Key::B) {
                 self.state.split_at_playhead();
             } else if i.key_pressed(Key::B) {
                 self.state.blade_tool_active = !self.state.blade_tool_active;
             }
-            // Shift+F freeze frame, Ctrl+D duplicate, Q/W quick trim, M marker
             if i.modifiers.matches_logically(Modifiers::SHIFT) && i.key_pressed(Key::F) {
                 self.state.insert_freeze_frame_at_playhead();
             }
@@ -91,7 +86,6 @@ impl RustCutApp {
             if i.key_pressed(Key::M) {
                 self.state.toggle_marker_at_playhead();
             }
-            // Undo / Redo
             if i.modifiers.matches_logically(Modifiers::COMMAND | Modifiers::SHIFT)
                 && i.key_pressed(Key::Z)
             {
@@ -105,7 +99,6 @@ impl RustCutApp {
                     self.state.mark_modified();
                 }
             }
-            // Delete selected
             if i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace) {
                 self.state.delete_selected(true);
             }
@@ -141,17 +134,18 @@ impl RustCutApp {
 impl eframe::App for RustCutApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.state.poll_background_tasks(&ctx);
         self.handle_shortcuts(&ctx);
         self.advance_playback(&ctx);
 
-        // 1. Top Studio Header Bar
+        // 1. Sleek 40px Studio Header Bar
         egui::Panel::top("rustcut_top_bar")
-            .exact_size(44.0)
+            .exact_size(40.0)
             .frame(
                 egui::Frame::new()
                     .fill(BG_PANEL)
                     .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                    .inner_margin(Margin::symmetric(12, 6)),
+                    .inner_margin(Margin::symmetric(12, 0)),
             )
             .show(ui, |ui| {
                 draw_top_bar(ui, &mut self.state);
@@ -160,60 +154,100 @@ impl eframe::App for RustCutApp {
         // 2. Bottom Magnetic Multi-Track Timeline
         egui::Panel::bottom("rustcut_timeline")
             .resizable(true)
-            .default_size(270.0)
-            .size_range(180.0..=520.0)
+            .default_size(255.0)
+            .size_range(175.0..=500.0)
             .frame(
                 egui::Frame::new()
-                    .fill(BG_ROOT)
+                    .fill(BG_PANEL)
                     .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                    .inner_margin(Margin::symmetric(8, 6)),
+                    .inner_margin(Margin::symmetric(10, 7)),
             )
             .show(ui, |ui| {
                 draw_timeline_panel(ui, &mut self.state);
             });
 
-        // 3. Top-Left Categorized Asset & Transitions Browser
+        // 3. Left Browser (Vertical Icon Rail + Procedural Thumbnail Drawer)
         egui::Panel::left("rustcut_browser")
             .resizable(true)
-            .default_size(310.0)
-            .size_range(240.0..=480.0)
+            .default_size(320.0)
+            .size_range(260.0..=480.0)
             .frame(
                 egui::Frame::new()
                     .fill(BG_PANEL)
                     .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                    .inner_margin(Margin::same(8)),
+                    .inner_margin(Margin::ZERO),
             )
             .show(ui, |ui| {
                 draw_browser_panel(ui, &mut self.state);
             });
 
-        // 4. Right Context-Sensitive Inspector
+        // 4. Right Context-Sensitive Inspector (Collapsible Cards + Pill Scrubbers)
         egui::Panel::right("rustcut_inspector")
             .resizable(true)
             .default_size(300.0)
-            .size_range(240.0..=440.0)
+            .size_range(260.0..=440.0)
             .frame(
                 egui::Frame::new()
                     .fill(BG_PANEL)
                     .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                    .inner_margin(Margin::same(10)),
+                    .inner_margin(Margin::symmetric(10, 8)),
             )
             .show(ui, |ui| {
                 draw_inspector_panel(ui, &mut self.state);
             });
 
-        // 5. Center GPU Preview Viewport & Transport Bar
+        // 5. Center Cinema Preview Stage & Floating Pill Transport Bar
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(BG_ROOT)
-                    .inner_margin(Margin::same(8)),
+                    .fill(BG_BASE)
+                    .inner_margin(Margin::same(10)),
             )
             .show(ui, |ui| {
                 draw_viewport_panel(ui, &mut self.state);
             });
 
-        // Modals (Export, Import Media, CapCut Draft Import, .rustcut Save/Load)
         draw_modals(&ctx, &mut self.state);
+        draw_drag_ghost(&ctx, &self.state);
     }
+}
+
+fn draw_drag_ghost(ctx: &egui::Context, state: &EditorState) {
+    let Some(payload) = &state.drag_payload else {
+        return;
+    };
+    let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+        return;
+    };
+    let label = match payload {
+        crate::state::DragPayload::Media(_) => "Drop Media Clip onto Track".to_string(),
+        crate::state::DragPayload::Transition(k) => {
+            format!("Drop Transition: {}", k.display_name())
+        }
+        crate::state::DragPayload::Vfx(k) => format!("Drop VFX: {}", k.label()),
+        crate::state::DragPayload::FilterPreset(n, _) => format!("Drop Filter: {n}"),
+        crate::state::DragPayload::TextPreset(t) => format!("Drop Text: {t}"),
+        crate::state::DragPayload::AdjustmentLayer => "Drop Adjustment Layer".to_string(),
+    };
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        egui::Id::unique("rustcut_drag_ghost"),
+    ));
+    let galley = painter.layout_no_wrap(
+        label,
+        egui::FontId::proportional(11.5),
+        crate::theme::TEXT_PRIMARY,
+    );
+    let rect = egui::Rect::from_min_size(
+        pos + egui::vec2(14.0, 14.0),
+        galley.size() + egui::vec2(18.0, 10.0),
+    );
+    painter.rect(
+        rect,
+        7.0,
+        crate::theme::BG_CARD,
+        Stroke::new(1.2, crate::theme::ACCENT_CYAN),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(rect.min + egui::vec2(9.0, 5.0), galley, crate::theme::TEXT_PRIMARY);
 }

@@ -37,9 +37,25 @@ pub struct MediaAsset {
     pub waveform_peaks: Vec<f32>,
     /// Optional color swatch for synthetic/demo clips when no file is on disk.
     pub placeholder_rgba: [u8; 4],
+    /// Optional lightweight editing proxy path (used for fast preview scrubbing; export uses `path`).
+    #[serde(default)]
+    pub proxy_path: Option<PathBuf>,
+    /// Source file size in bytes (used to detect multi-GB clips and suggest editing proxies).
+    #[serde(default)]
+    pub file_size_bytes: u64,
 }
 
 impl MediaAsset {
+    /// Returns the lightweight proxy path if present on disk, otherwise the original source path.
+    pub fn preview_path(&self) -> &std::path::Path {
+        if let Some(ref p) = self.proxy_path {
+            if p.exists() {
+                return p.as_path();
+            }
+        }
+        self.path.as_path()
+    }
+
     pub fn new_video(name: impl Into<String>, path: PathBuf, duration_us: TimeUs, width: u32, height: u32, fps: f64) -> Self {
         Self {
             id: Uuid::new_v4(),
@@ -55,6 +71,8 @@ impl MediaAsset {
             channels: 2,
             waveform_peaks: Vec::new(),
             placeholder_rgba: [36, 132, 168, 255],
+            proxy_path: None,
+            file_size_bytes: 0,
         }
     }
 
@@ -73,6 +91,8 @@ impl MediaAsset {
             channels: 2,
             waveform_peaks: Vec::new(),
             placeholder_rgba: [0, 196, 204, 255],
+            proxy_path: None,
+            file_size_bytes: 0,
         }
     }
 }
@@ -1025,22 +1045,16 @@ impl Project {
         let mut proj = Self::new("RustCut Demo Edit");
         let a1 = MediaAsset {
             placeholder_rgba: [28, 128, 168, 255],
-            waveform_peaks: (0..96)
-                .map(|i| 0.25 + 0.65 * ((i as f32 * 0.37).sin().abs()))
-                .collect(),
+            waveform_peaks: synth_realistic_waveform(256, 11, false),
             ..MediaAsset::new_video("Intro_Aerial.mp4", PathBuf::from("Intro_Aerial.mp4"), 3_000_000, 1920, 1080, 30.0)
         };
         let a2 = MediaAsset {
             placeholder_rgba: [186, 78, 92, 255],
-            waveform_peaks: (0..96)
-                .map(|i| 0.2 + 0.7 * ((i as f32 * 0.51 + 1.0).cos().abs()))
-                .collect(),
+            waveform_peaks: synth_realistic_waveform(320, 37, false),
             ..MediaAsset::new_video("Main_Action.mp4", PathBuf::from("Main_Action.mp4"), 4_000_000, 1920, 1080, 30.0)
         };
         let bgm = MediaAsset {
-            waveform_peaks: (0..180)
-                .map(|i| 0.3 + 0.6 * ((i as f32 * 0.22).sin().abs()))
-                .collect(),
+            waveform_peaks: synth_realistic_waveform(512, 73, true),
             ..MediaAsset::new_audio("Synthwave_Beat.wav", PathBuf::from("Synthwave_Beat.wav"), 7_000_000)
         };
 
@@ -1092,4 +1106,47 @@ impl Project {
 
         proj
     }
+}
+
+/// Deterministic realistic audio peak envelope generator (transients, beat hits, phrase pauses)
+/// for synthetic demo clips so timeline waveforms look like real speech/music rather than sine loops.
+fn synth_realistic_waveform(len: usize, seed: u32, musical_beats: bool) -> Vec<f32> {
+    let mut out = Vec::with_capacity(len);
+    let mut state = seed.wrapping_mul(747796405).wrapping_add(2891336453);
+    let mut next_rand = || -> f32 {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        ((state >> 8) & 0xFFFF) as f32 / 65535.0
+    };
+
+    let mut env = 0.25_f32;
+    for i in 0..len {
+        let t = i as f32 / len.max(1) as f32;
+        let r1 = next_rand();
+        let r2 = next_rand();
+
+        // Phrase dynamics: occasional quiet gaps/breaths in dialogue or drum breaks in music
+        let phrase = if musical_beats {
+            0.55 + 0.45 * (t * std::f32::consts::TAU * 2.5).sin().abs()
+        } else {
+            let gap = ((t * 5.3 + seed as f32 * 0.1).sin()).clamp(-0.2, 1.0);
+            if gap < 0.05 { 0.08 } else { 0.35 + 0.65 * gap }
+        };
+
+        // Beat / syllable transient attacks with natural exponential decay
+        let hit = if musical_beats && i % 16 == 0 {
+            0.95
+        } else if musical_beats && i % 8 == 4 {
+            0.78
+        } else if r1 > 0.78 {
+            0.45 + r2 * 0.55
+        } else {
+            0.0
+        };
+
+        env = (env * 0.62).max(hit);
+        let micro = 0.14 + r1 * 0.42 * r2;
+        let peak = ((env * 0.72 + micro * 0.52) * phrase).clamp(0.03, 1.0);
+        out.push(peak);
+    }
+    out
 }

@@ -5,8 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+ab_glyph.workspace = true
 anyhow.workspace = true
 bytemuck.workspace = true
+epaint_default_fonts.workspace = true
 glam.workspace = true
 image.workspace = true
 log.workspace = true

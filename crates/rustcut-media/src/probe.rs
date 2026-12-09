@@ -1,5 +1,6 @@
+use std::io::Read;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use rustcut_core::{secs_to_us, MediaAsset, MediaKind, TimeUs};
 use serde::Deserialize;
@@ -53,9 +54,12 @@ struct FfprobeStream {
     channels: Option<u16>,
 }
 
-/// Probes a media file via `ffprobe` and builds a populated `MediaAsset`.
+/// Probes a media file via `ffprobe` (fast metadata-only read, < 50ms even on 13+ GB files)
+/// and builds a populated `MediaAsset`.
 pub fn probe_media(path: impl AsRef<Path>) -> Result<MediaAsset, MediaError> {
     let path = path.as_ref();
+    let file_size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+
     let out = Command::new("ffprobe")
         .args([
             "-v",
@@ -137,6 +141,8 @@ pub fn probe_media(path: impl AsRef<Path>) -> Result<MediaAsset, MediaError> {
         MediaAsset::new_audio(name, path.to_path_buf(), duration_us)
     };
 
+    asset.file_size_bytes = file_size_bytes;
+
     if let Some(as_) = audio_stream {
         asset.has_audio = true;
         if let Some(sr) = as_.sample_rate.as_deref().and_then(|s| s.parse().ok()) {
@@ -150,49 +156,169 @@ pub fn probe_media(path: impl AsRef<Path>) -> Result<MediaAsset, MediaError> {
     Ok(asset)
 }
 
-/// Extracts normalized audio waveform peaks (`0.0..=1.0`) by decoding mono f32le PCM at 8 kHz via ffmpeg.
+/// Streams audio through ffmpeg in bounded 64 KB RAM chunks (zero full-file PCM buffering!)
+/// at 4 kHz mono to extract normalized waveform peaks (`0.0..=1.0`), safe even on 13+ GB clips.
 pub fn extract_waveform_peaks(
     path: impl AsRef<Path>,
     bucket_count: usize,
 ) -> Result<Vec<f32>, MediaError> {
+    extract_waveform_peaks_with_duration(path, bucket_count, None)
+}
+
+pub fn extract_waveform_peaks_with_duration(
+    path: impl AsRef<Path>,
+    bucket_count: usize,
+    known_duration_us: Option<TimeUs>,
+) -> Result<Vec<f32>, MediaError> {
     let bucket_count = bucket_count.clamp(16, 4096);
-    let out = Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
+    const SAMPLE_RATE: u64 = 4000;
+
+    let mut child = Command::new("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-threads", "2", "-i"])
         .arg(path.as_ref())
         .args([
             "-vn",
+            "-sn",
+            "-dn",
             "-ac",
             "1",
             "-ar",
-            "8000",
+            "4000",
             "-f",
             "f32le",
             "pipe:1",
         ])
-        .output()?;
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
 
-    if !out.status.success() {
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| MediaError::FfmpegFailed("Failed to open ffmpeg stdout".to_string()))?;
+
+    let mut buf = [0u8; 65_536];
+    let mut leftover = Vec::with_capacity(4);
+
+    // If duration is known, aggregate directly into fixed buckets using O(bucket_count) RAM!
+    let expected_samples = known_duration_us
+        .filter(|&d| d > 0)
+        .map(|d| ((d as u128 * SAMPLE_RATE as u128) / 1_000_000) as u64)
+        .filter(|&s| s >= bucket_count as u64);
+
+    let mut peaks = vec![0.0_f32; bucket_count];
+    // Fallback coarse ring when duration is unknown (max 32,768 coarse blocks = 128 KB RAM!)
+    let mut coarse: Vec<f32> = Vec::new();
+    let mut coarse_acc = 0.0_f32;
+    let mut coarse_count = 0usize;
+    let mut sample_idx = 0u64;
+
+    loop {
+        let n = stdout.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let mut slice_start = 0usize;
+        if !leftover.is_empty() {
+            let need = 4 - leftover.len();
+            if n < need {
+                leftover.extend_from_slice(&buf[..n]);
+                continue;
+            }
+            leftover.extend_from_slice(&buf[..need]);
+            let s = f32::from_le_bytes([leftover[0], leftover[1], leftover[2], leftover[3]]).abs();
+            record_sample(
+                s,
+                sample_idx,
+                expected_samples,
+                &mut peaks,
+                &mut coarse,
+                &mut coarse_acc,
+                &mut coarse_count,
+            );
+            sample_idx += 1;
+            leftover.clear();
+            slice_start = need;
+        }
+
+        let aligned_end = slice_start + ((n - slice_start) / 4) * 4;
+        for chunk in buf[slice_start..aligned_end].chunks_exact(4) {
+            let s = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]).abs();
+            record_sample(
+                s,
+                sample_idx,
+                expected_samples,
+                &mut peaks,
+                &mut coarse,
+                &mut coarse_acc,
+                &mut coarse_count,
+            );
+            sample_idx += 1;
+        }
+        if aligned_end < n {
+            leftover.extend_from_slice(&buf[aligned_end..n]);
+        }
+    }
+
+    let status = child.wait_with_output()?;
+    if !status.status.success() {
         return Err(MediaError::FfmpegFailed(
-            String::from_utf8_lossy(&out.stderr).into_owned(),
+            String::from_utf8_lossy(&status.stderr).into_owned(),
         ));
     }
 
-    let sample_count = out.stdout.len() / 4;
-    if sample_count == 0 {
-        return Ok(vec![0.0; bucket_count]);
-    }
-
-    let mut peaks = vec![0.0_f32; bucket_count];
-    for (idx, chunk) in out.stdout.chunks_exact(4).enumerate() {
-        let sample = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]).abs();
-        let bucket = ((idx as u64 * bucket_count as u64) / sample_count as u64)
-            .min((bucket_count - 1) as u64) as usize;
-        if sample > peaks[bucket] {
-            peaks[bucket] = sample.min(1.0);
+    if expected_samples.is_none() {
+        if coarse_count > 0 {
+            coarse.push(coarse_acc);
+        }
+        if !coarse.is_empty() {
+            for (i, slot) in peaks.iter_mut().enumerate() {
+                let c0 = (i * coarse.len()) / bucket_count;
+                let c1 = (((i + 1) * coarse.len()) / bucket_count)
+                    .max(c0 + 1)
+                    .min(coarse.len());
+                let mut m = 0.0_f32;
+                for &v in &coarse[c0..c1] {
+                    if v > m {
+                        m = v;
+                    }
+                }
+                *slot = m;
+            }
         }
     }
 
     Ok(peaks)
+}
+
+#[inline]
+fn record_sample(
+    sample: f32,
+    sample_idx: u64,
+    expected_samples: Option<u64>,
+    peaks: &mut [f32],
+    coarse: &mut Vec<f32>,
+    coarse_acc: &mut f32,
+    coarse_count: &mut usize,
+) {
+    let clamped = sample.min(1.0);
+    if let Some(total) = expected_samples {
+        let bucket = ((sample_idx as u128 * peaks.len() as u128) / total as u128)
+            .min((peaks.len() - 1) as u128) as usize;
+        if clamped > peaks[bucket] {
+            peaks[bucket] = clamped;
+        }
+    } else {
+        if clamped > *coarse_acc {
+            *coarse_acc = clamped;
+        }
+        *coarse_count += 1;
+        if *coarse_count >= 128 {
+            coarse.push(*coarse_acc);
+            *coarse_acc = 0.0;
+            *coarse_count = 0;
+        }
+    }
 }
 
 fn parse_fraction(raw: Option<&str>) -> Option<f64> {

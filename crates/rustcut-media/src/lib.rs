@@ -2,13 +2,17 @@ pub mod cache;
 pub mod decoder;
 pub mod exporter;
 pub mod probe;
+pub mod proxy;
 
 pub use cache::{FrameCacheKey, LruFrameCache, DEFAULT_MAX_CACHE_BYTES};
-pub use decoder::MediaDecoder;
+pub use decoder::{AsyncMediaDecoder, MediaDecoder};
 pub use exporter::{
     export_project, ffmpeg_has_encoder, ExportError, ExportProgress, ExportSettings, VideoCodec,
 };
-pub use probe::{extract_waveform_peaks, probe_media, MediaError};
+pub use probe::{
+    extract_waveform_peaks, extract_waveform_peaks_with_duration, probe_media, MediaError,
+};
+pub use proxy::{generate_edit_proxy, proxy_cache_dir};
 
 #[cfg(test)]
 mod tests {
@@ -165,7 +169,24 @@ mod tests {
         assert_eq!(exported.height, 720);
         assert!(exported.duration_us >= 850_000);
 
-        // 7. Cleanup temporary /tmp files
+        // 7. Verify non-blocking AsyncMediaDecoder delivers frames without blocking UI thread
+        let mut async_dec = AsyncMediaDecoder::new(DEFAULT_MAX_CACHE_BYTES);
+        async_dec.prefetch_mode = true;
+        let test_asset = probe_media(&src_video).unwrap();
+        let _ = rustcut_render::FrameProvider::fetch_frame(&mut async_dec, &test_asset, 0, 320, 180);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !async_dec.poll_new_frames() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        let cached = rustcut_render::FrameProvider::fetch_frame(&mut async_dec, &test_asset, 0, 320, 180);
+        assert!(cached.is_some(), "AsyncMediaDecoder should populate cache on background worker");
+
+        // 8. Verify 540p short-GOP editing proxy generation and cleanup
+        let proxy_path = generate_edit_proxy(&src_video).expect("generate_edit_proxy");
+        assert!(proxy_path.exists());
+        let _ = std::fs::remove_file(&proxy_path);
+
+        // 9. Cleanup temporary /tmp files
         let _ = std::fs::remove_file(&src_video);
         let _ = std::fs::remove_file(&out_video);
     }

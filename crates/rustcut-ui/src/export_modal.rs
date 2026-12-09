@@ -7,7 +7,7 @@ use rustcut_core::{
     ResolutionTier,
 };
 use rustcut_media::{
-    export_project, extract_waveform_peaks, probe_media, MediaDecoder, VideoCodec,
+    export_project, extract_waveform_peaks_with_duration, probe_media, MediaDecoder, VideoCodec,
 };
 use rustcut_render::RenderEngine;
 
@@ -266,13 +266,13 @@ fn draw_import_media_modal(ctx: &egui::Context, state: &mut EditorState) {
             {
                 let path = PathBuf::from(state.import_path_buf.trim());
                 match probe_media(&path) {
-                    Ok(mut asset) => {
-                        if asset.has_audio {
-                            if let Ok(peaks) = extract_waveform_peaks(&path, 128) {
-                                asset.waveform_peaks = peaks;
-                            }
-                        }
+                    Ok(asset) => {
                         let name = asset.name.clone();
+                        let media_id = asset.id;
+                        let has_audio = asset.has_audio;
+                        let dur_us = asset.duration_us;
+                        let size_bytes = asset.file_size_bytes;
+
                         state.history.execute(
                             format!("Import Media: {name}"),
                             &mut state.project,
@@ -281,7 +281,32 @@ fn draw_import_media_modal(ctx: &egui::Context, state: &mut EditorState) {
                                 true
                             },
                         );
-                        state.status_message = format!("Imported {name}");
+
+                        // Extract audio waveform asynchronously in bounded 64 KB chunks so 13+ GB clips import instantly!
+                        if has_audio {
+                            let wf_queue = Arc::clone(&state.bg_waveforms);
+                            let wf_path = path.clone();
+                            std::thread::spawn(move || {
+                                if let Ok(peaks) = extract_waveform_peaks_with_duration(
+                                    &wf_path,
+                                    256,
+                                    Some(dur_us),
+                                ) {
+                                    if let Ok(mut q) = wf_queue.lock() {
+                                        q.push((media_id, peaks));
+                                    }
+                                }
+                            });
+                        }
+
+                        if size_bytes >= 500 * 1024 * 1024 {
+                            let gb = size_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                            state.status_message = format!(
+                                "Imported {name} ({gb:.1} GB) — click 'Proxy' in Media Pool for instant scrubbing"
+                            );
+                        } else {
+                            state.status_message = format!("Imported {name}");
+                        }
                         state.mark_modified();
                         close_after = true;
                     }

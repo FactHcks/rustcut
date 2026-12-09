@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -5,7 +6,7 @@ use rustcut_core::{
     CaptionAnimationStyle, ClipId, ColorGrade, CommandHistory, MediaId, Project, TimeUs,
     TransitionCategory, TransitionId, TransitionKind, VfxKind,
 };
-use rustcut_media::{ExportSettings, MediaDecoder};
+use rustcut_media::{AsyncMediaDecoder, ExportSettings};
 use rustcut_render::RenderEngine;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +62,45 @@ pub enum TextInspectorTab {
     Style,
     Bubble,
     Animation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewportZoom {
+    Fit,
+    Pct50,
+    Pct75,
+    Pct100,
+    Pct150,
+}
+
+impl ViewportZoom {
+    pub const ALL: [ViewportZoom; 5] = [
+        ViewportZoom::Fit,
+        ViewportZoom::Pct50,
+        ViewportZoom::Pct75,
+        ViewportZoom::Pct100,
+        ViewportZoom::Pct150,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ViewportZoom::Fit => "Fit",
+            ViewportZoom::Pct50 => "50%",
+            ViewportZoom::Pct75 => "75%",
+            ViewportZoom::Pct100 => "100%",
+            ViewportZoom::Pct150 => "150%",
+        }
+    }
+
+    pub fn scale(self) -> Option<f32> {
+        match self {
+            ViewportZoom::Fit => None,
+            ViewportZoom::Pct50 => Some(0.5),
+            ViewportZoom::Pct75 => Some(0.75),
+            ViewportZoom::Pct100 => Some(1.0),
+            ViewportZoom::Pct150 => Some(1.5),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +166,8 @@ pub struct EditorState {
     pub gizmo_snap_x: bool,
     pub gizmo_snap_y: bool,
     pub gizmo_drag_snapshot: Option<Project>,
+    pub show_gizmo: bool,
+    pub viewport_zoom: ViewportZoom,
     pub show_rgb_scopes: bool,
     pub rgb_histogram: ([f32; 64], [f32; 64], [f32; 64]),
 
@@ -149,10 +191,13 @@ pub struct EditorState {
     // LUT quick input
     pub lut_path_input: String,
 
-    // GPU Render & Media Decode
+    // GPU Render & Non-Blocking Background Media Decode / Import / Proxy
     pub render_engine: Option<RenderEngine>,
     pub gpu_label: String,
-    pub media_decoder: MediaDecoder,
+    pub media_decoder: AsyncMediaDecoder,
+    pub bg_waveforms: Arc<Mutex<Vec<(MediaId, Vec<f32>)>>>,
+    pub bg_proxies: Arc<Mutex<Vec<(MediaId, Result<PathBuf, String>)>>>,
+    pub proxy_jobs_in_progress: HashSet<MediaId>,
     pub preview_texture: Option<egui::TextureHandle>,
     pub preview_dirty: bool,
     pub last_preview_time_us: TimeUs,
@@ -207,6 +252,8 @@ impl EditorState {
             gizmo_snap_x: false,
             gizmo_snap_y: false,
             gizmo_drag_snapshot: None,
+            show_gizmo: true,
+            viewport_zoom: ViewportZoom::Fit,
             show_rgb_scopes: false,
             rgb_histogram: ([0.0; 64], [0.0; 64], [0.0; 64]),
             show_import_modal: false,
@@ -226,11 +273,81 @@ impl EditorState {
             lut_path_input: String::new(),
             render_engine,
             gpu_label,
-            media_decoder: MediaDecoder::default(),
+            media_decoder: AsyncMediaDecoder::default(),
+            bg_waveforms: Arc::new(Mutex::new(Vec::new())),
+            bg_proxies: Arc::new(Mutex::new(Vec::new())),
+            proxy_jobs_in_progress: HashSet::new(),
             preview_texture: None,
             preview_dirty: true,
             last_preview_time_us: -1,
         }
+    }
+
+    /// Drains completed background waveform extractions, editing proxy builds, and newly decoded
+    /// frames from the background streaming worker without ever blocking the UI thread.
+    pub fn poll_background_tasks(&mut self, ctx: &egui::Context) {
+        if self.media_decoder.poll_new_frames() {
+            self.preview_dirty = true;
+            ctx.request_repaint();
+        }
+        if self.media_decoder.is_decoding() || !self.proxy_jobs_in_progress.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(32));
+        }
+
+        if let Ok(mut wf_queue) = self.bg_waveforms.try_lock() {
+            for (media_id, peaks) in wf_queue.drain(..) {
+                if let Some(asset) = self.project.media_pool.get_mut(&media_id) {
+                    asset.waveform_peaks = peaks;
+                    ctx.request_repaint();
+                }
+            }
+        }
+
+        if let Ok(mut px_queue) = self.bg_proxies.try_lock() {
+            for (media_id, res) in px_queue.drain(..) {
+                self.proxy_jobs_in_progress.remove(&media_id);
+                match res {
+                    Ok(proxy_path) => {
+                        if let Some(asset) = self.project.media_pool.get_mut(&media_id) {
+                            asset.proxy_path = Some(proxy_path);
+                            self.status_message =
+                                format!("Editing proxy ready for {}", asset.name);
+                        }
+                        self.media_decoder.clear_cache();
+                        self.preview_dirty = true;
+                        ctx.request_repaint();
+                    }
+                    Err(e) => {
+                        self.status_message = format!("Proxy generation failed: {e}");
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn start_proxy_generation(&mut self, media_id: MediaId) {
+        if self.proxy_jobs_in_progress.contains(&media_id) {
+            return;
+        }
+        let Some(asset) = self.project.media_pool.get(&media_id) else {
+            return;
+        };
+        if !asset.path.exists() {
+            self.status_message = "Cannot build proxy: source file not found on disk".to_string();
+            return;
+        }
+        let source_path = asset.path.clone();
+        let name = asset.name.clone();
+        self.proxy_jobs_in_progress.insert(media_id);
+        self.status_message = format!("Building 540p fast-scrub proxy for {name}…");
+
+        let queue = Arc::clone(&self.bg_proxies);
+        std::thread::spawn(move || {
+            let res = rustcut_media::generate_edit_proxy(&source_path).map_err(|e| e.to_string());
+            if let Ok(mut q) = queue.lock() {
+                q.push((media_id, res));
+            }
+        });
     }
 
     pub fn mark_modified(&mut self) {

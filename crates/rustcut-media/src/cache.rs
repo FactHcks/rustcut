@@ -69,6 +69,22 @@ impl LruFrameCache {
         Some(frame)
     }
 
+    /// Returns the temporally nearest cached frame for `media_id` (matching dimensions)
+    /// so scrubbing large multi-GB clips never blanks out or stalls the UI thread.
+    pub fn get_nearest(
+        &self,
+        media_id: MediaId,
+        target_us: TimeUs,
+        width: u32,
+        height: u32,
+    ) -> Option<Arc<RgbaFrame>> {
+        self.map
+            .iter()
+            .filter(|(k, _)| k.media_id == media_id && k.width == width && k.height == height)
+            .min_by_key(|(k, _)| (k.frame_bucket_us - target_us).abs())
+            .map(|(_, (f, _))| Arc::clone(f))
+    }
+
     /// Inserts a frame while strictly enforcing `self.current_bytes <= self.max_bytes`.
     pub fn insert(&mut self, key: FrameCacheKey, frame: RgbaFrame) -> Arc<RgbaFrame> {
         let size = frame.data.len();

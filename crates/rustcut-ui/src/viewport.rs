@@ -3,32 +3,65 @@ use rustcut_core::{
     format_timecode, frame_duration_us, AnimatableProperty, ClipKind, EasingCurve,
 };
 
-use crate::state::{EditorState, Selection};
-use crate::theme::{ACCENT_CYAN, BG_CANVAS, BG_CARD, BORDER_SUBTLE, TEXT_PRIMARY, TEXT_SECONDARY};
+use crate::icons::{draw_icon, IconKind};
+use crate::state::{EditorState, Selection, ViewportZoom};
+use crate::theme::{
+    ACCENT_CYAN, ACCENT_CYAN_HOVER, BG_CARD, BG_CINEMA, BG_PANEL, BORDER_LIGHT, BORDER_SUBTLE,
+    TEXT_PRIMARY, TEXT_SECONDARY,
+};
+use crate::widgets::icon_only_button;
 
+/// Deep dark cinema preview stage with generous breathing room, soft drop shadow,
+/// sleek bounding-box transform gizmo, and a floating pill transport bar underneath.
 pub fn draw_viewport_panel(ui: &mut Ui, state: &mut EditorState) {
-    // Refresh GPU preview frame if playhead or edits changed
+    // Configure async decoder scrub/prefetch hints before rendering
+    state.media_decoder.scrub_fast_mode = !state.is_playing && ui.input(|i| i.pointer.any_down());
+    state.media_decoder.prefetch_mode = state.is_playing;
     refresh_preview_texture(ui.ctx(), state);
 
-    let avail = ui.available_size();
-    let transport_h = 40.0;
-    let canvas_h = (avail.y - transport_h - 6.0).max(120.0);
+    let full = ui.max_rect();
+    let transport_bar_h = 46.0;
+    let stage_rect = Rect::from_min_max(
+        full.min,
+        Pos2::new(full.right(), (full.bottom() - transport_bar_h).max(full.top() + 120.0)),
+    );
+    let transport_zone = Rect::from_min_max(
+        Pos2::new(full.left(), stage_rect.bottom()),
+        full.max,
+    );
 
-    // Dark preview viewport area
-    let (viewport_rect, _) =
-        ui.allocate_exact_size(Vec2::new(avail.x, canvas_h), Sense::hover());
-    ui.painter().rect_filled(viewport_rect, 4.0, BG_CANVAS);
+    // Cinema stage backdrop
+    ui.painter().rect_filled(stage_rect, 8.0, BG_CINEMA);
+    ui.painter().rect_stroke(
+        stage_rect,
+        8.0,
+        Stroke::new(1.0, BORDER_SUBTLE),
+        egui::StrokeKind::Inside,
+    );
 
-    // Fit preview rect matching project AspectRatio inside viewport_rect with 12px margin
+    // Compute fitted preview canvas rect with generous cinema padding
     let aspect = state.project.aspect_ratio.ratio_f32();
-    let max_w = (viewport_rect.width() - 24.0).max(64.0);
-    let max_h = (viewport_rect.height() - 24.0).max(64.0);
-    let (draw_w, draw_h) = if max_w / max_h > aspect {
-        (max_h * aspect, max_h)
+    let pad = 28.0;
+    let avail_w = (stage_rect.width() - pad * 2.0).max(80.0);
+    let avail_h = (stage_rect.height() - pad * 2.0).max(80.0);
+    let (fit_w, fit_h) = if avail_w / avail_h > aspect {
+        (avail_h * aspect, avail_h)
     } else {
-        (max_w, max_w / aspect)
+        (avail_w, avail_w / aspect)
     };
-    let preview_rect = Rect::from_center_size(viewport_rect.center(), Vec2::new(draw_w, draw_h));
+    let zoom_mul = state.viewport_zoom.scale().unwrap_or(1.0);
+    let draw_w = (fit_w * zoom_mul).min(stage_rect.width() - 12.0);
+    let draw_h = (fit_h * zoom_mul).min(stage_rect.height() - 12.0);
+    let preview_rect = Rect::from_center_size(stage_rect.center(), Vec2::new(draw_w, draw_h));
+
+    // Multi-layered cinema drop shadow behind video frame
+    for (expand, alpha) in [(16.0, 26), (9.0, 46), (4.0, 72)] {
+        ui.painter().rect_filled(
+            preview_rect.expand(expand).translate(Vec2::new(0.0, 4.0)),
+            6.0,
+            Color32::from_black_alpha(alpha),
+        );
+    }
 
     if let Some(tex) = &state.preview_texture {
         ui.painter().image(
@@ -38,110 +71,200 @@ pub fn draw_viewport_panel(ui: &mut Ui, state: &mut EditorState) {
             Color32::WHITE,
         );
     } else {
-        ui.painter()
-            .rect_filled(preview_rect, 2.0, Color32::from_rgb(0x12, 0x12, 0x15));
+        ui.painter().rect_filled(preview_rect, 2.0, BG_PANEL);
         ui.painter().text(
             preview_rect.center(),
             egui::Align2::CENTER_CENTER,
             "No GPU Preview",
-            egui::FontId::proportional(14.0),
+            egui::FontId::proportional(13.0),
             TEXT_SECONDARY,
         );
     }
 
     ui.painter().rect_stroke(
         preview_rect,
-        0.0,
-        Stroke::new(1.0, BORDER_SUBTLE),
+        1.0,
+        Stroke::new(1.0, BORDER_LIGHT.linear_multiply(0.55)),
         egui::StrokeKind::Outside,
     );
 
-    // Interactive Bounding-Box Transform Gizmo for the currently selected visual clip
-    draw_transform_gizmo(ui, state, preview_rect);
-
-    // Optional Live RGB Histogram / Color Scopes HUD
-    if state.show_rgb_scopes {
-        draw_rgb_scopes_hud(ui, state, preview_rect);
+    if state.show_gizmo {
+        draw_transform_gizmo(ui, state, preview_rect);
     }
 
-    ui.add_space(4.0);
+    if state.show_rgb_scopes {
+        draw_rgb_scopes_hud(ui, state, stage_rect);
+    }
 
-    // CapCut-style Transport Bar
-    ui.horizontal_centered(|ui| {
-        let cur_tc = format_timecode(state.playhead_us, state.project.timeline.fps);
-        let dur_tc = format_timecode(state.project.timeline.duration_us(), state.project.timeline.fps);
+    // Subtle non-blocking decode status pill when seeking deep inside a multi-GB file
+    if state.media_decoder.is_decoding() {
+        let pill = Rect::from_min_size(
+            stage_rect.min + Vec2::new(10.0, 10.0),
+            Vec2::new(82.0, 20.0),
+        );
+        ui.painter()
+            .rect_filled(pill, 10.0, Color32::from_rgba_unmultiplied(16, 18, 24, 205));
+        ui.painter()
+            .rect_stroke(pill, 10.0, Stroke::new(1.0, ACCENT_CYAN), egui::StrokeKind::Inside);
+        ui.painter().text(
+            pill.center(),
+            egui::Align2::CENTER_CENTER,
+            "Decoding…",
+            egui::FontId::proportional(10.0),
+            ACCENT_CYAN,
+        );
+    }
 
-        ui.label(
-            RichText::new(cur_tc)
-                .monospace()
+    // --- Floating Pill Transport Bar ---
+    draw_floating_transport_bar(ui, state, transport_zone);
+}
+
+fn draw_floating_transport_bar(ui: &mut Ui, state: &mut EditorState, zone: Rect) {
+    let pill_w = (zone.width() - 24.0).clamp(380.0, 620.0);
+    let pill_h = 34.0;
+    let pill_rect = Rect::from_center_size(zone.center(), Vec2::new(pill_w, pill_h));
+
+    // Soft drop shadow + elevated floating pill surface
+    ui.painter().rect_filled(
+        pill_rect.expand(2.0).translate(Vec2::new(0.0, 2.0)),
+        18.0,
+        Color32::from_black_alpha(90),
+    );
+    ui.painter().rect(
+        pill_rect,
+        17.0,
+        BG_PANEL,
+        Stroke::new(1.0, BORDER_LIGHT),
+        egui::StrokeKind::Inside,
+    );
+
+    // 1. Left inside pill: Timecode readout
+    let tc_rect = Rect::from_min_max(
+        Pos2::new(pill_rect.left() + 14.0, pill_rect.top()),
+        Pos2::new(pill_rect.left() + 190.0, pill_rect.bottom()),
+    );
+    let mut tc_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(tc_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    let cur_tc = format_timecode(state.playhead_us, state.project.timeline.fps);
+    let dur_tc = format_timecode(state.project.timeline.duration_us(), state.project.timeline.fps);
+    tc_ui.label(RichText::new(cur_tc).monospace().strong().size(11.5).color(ACCENT_CYAN));
+    tc_ui.label(RichText::new(format!("/ {dur_tc}")).monospace().size(11.0).color(TEXT_SECONDARY));
+
+    // 2. Dead-Center inside pill: SkipStart, StepBack, Circular Cyan Play/Pause, StepForward
+    let controls_w = 136.0;
+    let controls_rect = Rect::from_center_size(pill_rect.center(), Vec2::new(controls_w, pill_h));
+    let mut ctl_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(controls_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    ctl_ui.spacing_mut().item_spacing.x = 6.0;
+    let frame_us = frame_duration_us(state.project.timeline.fps);
+
+    if icon_only_button(&mut ctl_ui, IconKind::SkipStart, 24.0, false, ACCENT_CYAN, "Jump to Start").clicked() {
+        state.playhead_us = 0;
+        state.preview_dirty = true;
+    }
+    if icon_only_button(&mut ctl_ui, IconKind::StepBack, 24.0, false, ACCENT_CYAN, "Previous Frame (Left)").clicked() {
+        state.playhead_us = (state.playhead_us - frame_us).max(0);
+        state.is_playing = false;
+        state.preview_dirty = true;
+    }
+
+    // Prominent circular Play / Pause button
+    let (play_r, play_resp) = ctl_ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+    let play_bg = if play_resp.hovered() {
+        ACCENT_CYAN_HOVER
+    } else {
+        ACCENT_CYAN
+    };
+    ctl_ui.painter().circle_filled(
+        play_r.center(),
+        14.0,
+        Color32::from_rgba_unmultiplied(0, 196, 204, if play_resp.hovered() { 64 } else { 32 }),
+    );
+    ctl_ui.painter().circle_filled(play_r.center(), 12.5, play_bg);
+    draw_icon(
+        ctl_ui.painter(),
+        play_r.shrink(7.0),
+        if state.is_playing { IconKind::Pause } else { IconKind::Play },
+        Color32::from_rgb(0x09, 0x10, 0x12),
+    );
+    if play_resp
+        .on_hover_text("Play / Pause (Space)  •  J / K / L Shuttle")
+        .clicked()
+    {
+        state.is_playing = !state.is_playing;
+        state.shuttle_speed = 1.0;
+        state.last_frame_time = None;
+    }
+
+    if icon_only_button(&mut ctl_ui, IconKind::StepForward, 24.0, false, ACCENT_CYAN, "Next Frame (Right)").clicked() {
+        let max_t = state.project.timeline.duration_us();
+        state.playhead_us = (state.playhead_us + frame_us).min(max_t);
+        state.is_playing = false;
+        state.preview_dirty = true;
+    }
+
+    if state.is_playing && (state.shuttle_speed - 1.0).abs() > 0.05 {
+        ctl_ui.label(
+            RichText::new(format!("{:.0}x", state.shuttle_speed))
                 .strong()
+                .size(10.5)
                 .color(ACCENT_CYAN),
         );
-        ui.label(RichText::new(format!("/ {dur_tc}")).monospace().color(TEXT_SECONDARY));
+    }
 
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let scopes_on = state.show_rgb_scopes;
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new("📊 Scopes")
-                            .size(11.0)
-                            .color(if scopes_on { Color32::BLACK } else { TEXT_PRIMARY }),
-                    )
-                    .fill(if scopes_on { ACCENT_CYAN } else { BG_CARD }),
-                )
-                .on_hover_text("Toggle Live RGB Histogram Scopes HUD")
-                .clicked()
-            {
-                state.show_rgb_scopes = !scopes_on;
-                state.preview_dirty = true;
+    // 3. Right inside pill: Zoom-to-Fit dropdown + Gizmo toggle + Scopes toggle
+    let right_rect = Rect::from_min_max(
+        Pos2::new(pill_rect.right() - 160.0, pill_rect.top()),
+        Pos2::new(pill_rect.right() - 10.0, pill_rect.bottom()),
+    );
+    let mut r_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(right_rect)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    r_ui.spacing_mut().item_spacing.x = 5.0;
+
+    if icon_only_button(
+        &mut r_ui,
+        IconKind::Scopes,
+        24.0,
+        state.show_rgb_scopes,
+        ACCENT_CYAN,
+        "Toggle RGB Histogram Scopes",
+    )
+    .clicked()
+    {
+        state.show_rgb_scopes = !state.show_rgb_scopes;
+        state.preview_dirty = true;
+    }
+
+    if icon_only_button(
+        &mut r_ui,
+        IconKind::Gizmo,
+        24.0,
+        state.show_gizmo,
+        ACCENT_CYAN,
+        "Toggle Transform Gizmo Overlay",
+    )
+    .clicked()
+    {
+        state.show_gizmo = !state.show_gizmo;
+    }
+
+    egui::ComboBox::from_id_salt("viewport_zoom")
+        .width(54.0)
+        .selected_text(RichText::new(state.viewport_zoom.label()).size(11.0))
+        .show_ui(&mut r_ui, |ui| {
+            for z in ViewportZoom::ALL {
+                ui.selectable_value(&mut state.viewport_zoom, z, z.label());
             }
         });
-
-        ui.with_layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
-            ui.horizontal(|ui| {
-                let frame_us = frame_duration_us(state.project.timeline.fps);
-                if ui.button("⏮").on_hover_text("Jump to Start").clicked() {
-                    state.playhead_us = 0;
-                    state.preview_dirty = true;
-                }
-                if ui.button("◀|").on_hover_text("Previous Frame (Left)").clicked() {
-                    state.playhead_us = (state.playhead_us - frame_us).max(0);
-                    state.is_playing = false;
-                    state.preview_dirty = true;
-                }
-
-                let play_lbl = if state.is_playing { " ⏸ " } else { " ▶ " };
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new(play_lbl).strong().color(ACCENT_CYAN))
-                            .fill(BG_CARD),
-                    )
-                    .on_hover_text("Play / Pause (Space)  •  J/K/L Shuttle")
-                    .clicked()
-                {
-                    state.is_playing = !state.is_playing;
-                    state.shuttle_speed = 1.0;
-                    state.last_frame_time = None;
-                }
-
-                if ui.button("|▶").on_hover_text("Next Frame (Right)").clicked() {
-                    let max_t = state.project.timeline.duration_us();
-                    state.playhead_us = (state.playhead_us + frame_us).min(max_t);
-                    state.is_playing = false;
-                    state.preview_dirty = true;
-                }
-
-                if state.is_playing && (state.shuttle_speed - 1.0).abs() > 0.05 {
-                    ui.label(
-                        RichText::new(format!("{:.1}x", state.shuttle_speed))
-                            .strong()
-                            .color(ACCENT_CYAN),
-                    );
-                }
-            });
-        });
-    });
 }
 
 fn refresh_preview_texture(ctx: &egui::Context, state: &mut EditorState) {
@@ -153,7 +276,6 @@ fn refresh_preview_texture(ctx: &egui::Context, state: &mut EditorState) {
     };
 
     let (pw, ph) = state.project.preview_dimensions();
-    // Cap interactive preview dimensions to keep real-time UI scrubbing crisp
     let scale = (960.0 / pw.max(ph) as f32).min(1.0);
     let w = ((pw as f32 * scale) as u32).max(64) & !1;
     let h = ((ph as f32 * scale) as u32).max(64) & !1;
@@ -213,12 +335,18 @@ fn draw_transform_gizmo(ui: &mut Ui, state: &mut EditorState, preview_rect: Rect
         rot(half_w, half_h),
         rot(-half_w, half_h),
     ];
-    let rot_stem_base = rot(0.0, -half_h);
-    let rot_handle = rot(0.0, -half_h - 22.0);
+    let edge_mids = [
+        rot(0.0, -half_h),
+        rot(half_w, 0.0),
+        rot(0.0, half_h),
+        rot(-half_w, 0.0),
+    ];
+    let rot_stem_base = edge_mids[0];
+    let rot_handle = rot(0.0, -half_h - 18.0);
 
-    // Interactive body drag (move with center snap guides)
+    // Body drag (move + center snap guides)
     let body_rect = Rect::from_center_size(center, Vec2::new(half_w * 2.0, half_h * 2.0))
-        .intersect(preview_rect.expand(40.0));
+        .intersect(preview_rect.expand(30.0));
     let body_resp = ui.interact(body_rect, ui.scope_id().with(("gizmo_move", clip_id)), Sense::drag());
 
     if body_resp.drag_started() {
@@ -231,7 +359,6 @@ fn draw_transform_gizmo(ui: &mut Ui, state: &mut EditorState, preview_rect: Rect
         if let Some((_, c)) = state.project.timeline.find_clip_mut(clip_id) {
             let mut nx = c.transform.position[0] + dx_norm;
             let mut ny = c.transform.position[1] + dy_norm;
-            // Center snap guides within 2% of frame
             state.gizmo_snap_x = nx.abs() < 0.02;
             state.gizmo_snap_y = ny.abs() < 0.02;
             if state.gizmo_snap_x {
@@ -260,25 +387,22 @@ fn draw_transform_gizmo(ui: &mut Ui, state: &mut EditorState, preview_rect: Rect
         }
     }
 
-    // Corner scale handles
-    let mut scaled_now = false;
+    // Corner uniform scale handles
     for (i, corner) in corners.iter().enumerate() {
-        let hrect = Rect::from_center_size(*corner, Vec2::splat(14.0));
+        let hrect = Rect::from_center_size(*corner, Vec2::splat(13.0));
         let hresp = ui.interact(hrect, ui.scope_id().with(("gizmo_scale", clip_id, i)), Sense::drag());
         if hresp.drag_started() {
             state.gizmo_drag_snapshot = Some(state.project.clone());
         }
         if hresp.dragged() {
             if let Some(pos) = hresp.interact_pointer_pos() {
-                let dist_x = (pos.x - center.x).abs();
-                let dist_y = (pos.y - center.y).abs();
-                let sx = (dist_x / (preview_rect.width() * 0.5).max(1.0)).clamp(0.05, 5.0);
-                let sy = (dist_y / (preview_rect.height() * 0.5).max(1.0)).clamp(0.05, 5.0);
+                let sx = ((pos.x - center.x).abs() / (preview_rect.width() * 0.5).max(1.0)).clamp(0.05, 5.0);
+                let sy = ((pos.y - center.y).abs() / (preview_rect.height() * 0.5).max(1.0)).clamp(0.05, 5.0);
                 let uniform = 0.5 * (sx + sy);
                 if let Some((_, c)) = state.project.timeline.find_clip_mut(clip_id) {
                     c.transform.scale = [uniform, uniform];
                 }
-                scaled_now = true;
+                state.preview_dirty = true;
             }
         }
         if hresp.drag_stopped() {
@@ -288,12 +412,38 @@ fn draw_transform_gizmo(ui: &mut Ui, state: &mut EditorState, preview_rect: Rect
             }
         }
     }
-    if scaled_now {
-        state.preview_dirty = true;
+
+    // Edge non-uniform resize handles (top/right/bottom/left)
+    for (i, edge) in edge_mids.iter().enumerate() {
+        let erect = Rect::from_center_size(*edge, Vec2::splat(11.0));
+        let eresp = ui.interact(erect, ui.scope_id().with(("gizmo_edge", clip_id, i)), Sense::drag());
+        if eresp.drag_started() {
+            state.gizmo_drag_snapshot = Some(state.project.clone());
+        }
+        if eresp.dragged() {
+            if let Some(pos) = eresp.interact_pointer_pos() {
+                if let Some((_, c)) = state.project.timeline.find_clip_mut(clip_id) {
+                    if i == 1 || i == 3 {
+                        c.transform.scale[0] =
+                            ((pos.x - center.x).abs() / (preview_rect.width() * 0.5).max(1.0)).clamp(0.05, 5.0);
+                    } else {
+                        c.transform.scale[1] =
+                            ((pos.y - center.y).abs() / (preview_rect.height() * 0.5).max(1.0)).clamp(0.05, 5.0);
+                    }
+                }
+                state.preview_dirty = true;
+            }
+        }
+        if eresp.drag_stopped() {
+            if let Some(before) = state.gizmo_drag_snapshot.take() {
+                state.history.record("Resize Clip Transform", &before);
+                state.mark_modified();
+            }
+        }
     }
 
-    // Rotation handle
-    let rrect = Rect::from_center_size(rot_handle, Vec2::splat(16.0));
+    // Rotation stem handle
+    let rrect = Rect::from_center_size(rot_handle, Vec2::splat(15.0));
     let rresp = ui.interact(rrect, ui.scope_id().with(("gizmo_rot", clip_id)), Sense::drag());
     if rresp.drag_started() {
         state.gizmo_drag_snapshot = Some(state.project.clone());
@@ -303,12 +453,10 @@ fn draw_transform_gizmo(ui: &mut Ui, state: &mut EditorState, preview_rect: Rect
             let v = pos - center;
             let deg = v.y.atan2(v.x).to_degrees() + 90.0;
             if let Some((_, c)) = state.project.timeline.find_clip_mut(clip_id) {
-                // Snap near 0 / 90 / 180 / -90
-                let snapped = [0.0_f32, 90.0, 180.0, -90.0, -180.0]
+                c.transform.rotation_deg = [0.0_f32, 90.0, 180.0, -90.0, -180.0]
                     .into_iter()
                     .find(|&a| (deg - a).abs() < 3.0)
                     .unwrap_or(deg);
-                c.transform.rotation_deg = snapped;
             }
             state.preview_dirty = true;
         }
@@ -320,15 +468,15 @@ fn draw_transform_gizmo(ui: &mut Ui, state: &mut EditorState, preview_rect: Rect
         }
     }
 
-    // Paint bounding box + handles + center snap guides
-    let painter = ui.painter_at(preview_rect.expand(30.0));
+    // Paint sleek thin gizmo frame, crisp square corner handles, and subtle pill edge handles
+    let painter = ui.painter_at(preview_rect.expand(26.0));
     if state.gizmo_snap_x {
         painter.line_segment(
             [
                 Pos2::new(preview_rect.center().x, preview_rect.top()),
                 Pos2::new(preview_rect.center().x, preview_rect.bottom()),
             ],
-            Stroke::new(1.2, ACCENT_CYAN),
+            Stroke::new(1.0, ACCENT_CYAN),
         );
     }
     if state.gizmo_snap_y {
@@ -337,22 +485,28 @@ fn draw_transform_gizmo(ui: &mut Ui, state: &mut EditorState, preview_rect: Rect
                 Pos2::new(preview_rect.left(), preview_rect.center().y),
                 Pos2::new(preview_rect.right(), preview_rect.center().y),
             ],
-            Stroke::new(1.2, ACCENT_CYAN),
+            Stroke::new(1.0, ACCENT_CYAN),
         );
     }
 
+    let line_col = Color32::from_rgba_unmultiplied(0x00, 0xD8, 0xE2, 200);
     for i in 0..4 {
-        painter.line_segment(
-            [corners[i], corners[(i + 1) % 4]],
-            Stroke::new(1.5, ACCENT_CYAN),
-        );
+        painter.line_segment([corners[i], corners[(i + 1) % 4]], Stroke::new(1.2, line_col));
     }
-    for c in corners {
-        painter.circle_filled(c, 4.5, TEXT_PRIMARY);
-        painter.circle_stroke(c, 4.5, Stroke::new(1.5, ACCENT_CYAN));
+    for c_pt in corners {
+        let r = Rect::from_center_size(c_pt, Vec2::splat(7.0));
+        painter.rect_filled(r, 1.5, TEXT_PRIMARY);
+        painter.rect_stroke(r, 1.5, Stroke::new(1.2, ACCENT_CYAN), egui::StrokeKind::Outside);
     }
-    painter.line_segment([rot_stem_base, rot_handle], Stroke::new(1.5, ACCENT_CYAN));
-    painter.circle_filled(rot_handle, 5.0, ACCENT_CYAN);
+    for (i, e_pt) in edge_mids.iter().enumerate() {
+        let sz = if i % 2 == 0 { Vec2::new(12.0, 4.0) } else { Vec2::new(4.0, 12.0) };
+        let r = Rect::from_center_size(*e_pt, sz);
+        painter.rect_filled(r, 2.0, TEXT_PRIMARY);
+        painter.rect_stroke(r, 2.0, Stroke::new(1.0, BG_CARD), egui::StrokeKind::Outside);
+    }
+    painter.line_segment([rot_stem_base, rot_handle], Stroke::new(1.2, line_col));
+    painter.circle_filled(rot_handle, 4.5, BG_PANEL);
+    painter.circle_stroke(rot_handle, 4.5, Stroke::new(1.5, ACCENT_CYAN));
 }
 
 fn compute_rgb_histogram(rgba: &[u8]) -> ([f32; 64], [f32; 64], [f32; 64]) {
@@ -383,23 +537,18 @@ fn compute_rgb_histogram(rgba: &[u8]) -> ([f32; 64], [f32; 64], [f32; 64]) {
     (rf, gf, bf)
 }
 
-fn draw_rgb_scopes_hud(ui: &Ui, state: &EditorState, preview_rect: Rect) {
-    let hud_w = 152.0_f32.min(preview_rect.width() * 0.45);
-    let hud_h = 68.0;
+fn draw_rgb_scopes_hud(ui: &Ui, state: &EditorState, stage_rect: Rect) {
+    let hud_w = 160.0_f32.min(stage_rect.width() * 0.42);
+    let hud_h = 72.0;
     let rect = Rect::from_min_size(
-        Pos2::new(preview_rect.right() - hud_w - 8.0, preview_rect.top() + 8.0),
+        Pos2::new(stage_rect.right() - hud_w - 10.0, stage_rect.top() + 10.0),
         Vec2::new(hud_w, hud_h),
     );
     let p = ui.painter();
-    p.rect_filled(rect, 5.0, Color32::from_rgba_unmultiplied(14, 14, 18, 215));
-    p.rect_stroke(
-        rect,
-        5.0,
-        Stroke::new(1.0, BORDER_SUBTLE),
-        egui::StrokeKind::Inside,
-    );
+    p.rect_filled(rect, 7.0, Color32::from_rgba_unmultiplied(16, 16, 22, 224));
+    p.rect_stroke(rect, 7.0, Stroke::new(1.0, BORDER_LIGHT), egui::StrokeKind::Inside);
     p.text(
-        rect.min + Vec2::new(6.0, 3.0),
+        rect.min + Vec2::new(8.0, 5.0),
         egui::Align2::LEFT_TOP,
         "RGB SCOPE",
         egui::FontId::monospace(9.0),
@@ -407,14 +556,14 @@ fn draw_rgb_scopes_hud(ui: &Ui, state: &EditorState, preview_rect: Rect) {
     );
 
     let plot = Rect::from_min_max(
-        Pos2::new(rect.left() + 4.0, rect.top() + 16.0),
-        Pos2::new(rect.right() - 4.0, rect.bottom() - 4.0),
+        Pos2::new(rect.left() + 6.0, rect.top() + 18.0),
+        Pos2::new(rect.right() - 6.0, rect.bottom() - 6.0),
     );
     let (rh, gh, bh) = &state.rgb_histogram;
     for (bins, col) in [
-        (rh, Color32::from_rgba_unmultiplied(245, 72, 84, 180)),
-        (gh, Color32::from_rgba_unmultiplied(72, 230, 128, 180)),
-        (bh, Color32::from_rgba_unmultiplied(64, 188, 255, 180)),
+        (rh, Color32::from_rgba_unmultiplied(255, 77, 109, 195)),
+        (gh, Color32::from_rgba_unmultiplied(58, 226, 138, 195)),
+        (bh, Color32::from_rgba_unmultiplied(0, 196, 204, 195)),
     ] {
         let mut prev: Option<Pos2> = None;
         for (i, &v) in bins.iter().enumerate() {
@@ -422,7 +571,7 @@ fn draw_rgb_scopes_hud(ui: &Ui, state: &EditorState, preview_rect: Rect) {
             let y = plot.bottom() - v * plot.height();
             let pt = Pos2::new(x, y);
             if let Some(p0) = prev {
-                p.line_segment([p0, pt], Stroke::new(1.2, col));
+                p.line_segment([p0, pt], Stroke::new(1.3, col));
             }
             prev = Some(pt);
         }

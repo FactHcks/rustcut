@@ -1,12 +1,14 @@
 pub mod app;
 pub mod browser;
 pub mod export_modal;
+pub mod icons;
 pub mod inspector;
 pub mod state;
 pub mod theme;
 pub mod timeline_ui;
 pub mod top_bar;
 pub mod viewport;
+pub mod widgets;
 
 pub use app::RustCutApp;
 pub use state::{BrowserTab, EditorState, Selection};
