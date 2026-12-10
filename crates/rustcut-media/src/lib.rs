@@ -18,7 +18,7 @@ pub use probe::{
     extract_waveform_peaks, extract_waveform_peaks_with_duration, normalize_user_path, probe_media,
     MediaError,
 };
-pub use proxy::{generate_edit_proxy, proxy_cache_dir};
+pub use proxy::{generate_edit_proxy, proxy_cache_dir, proxy_dir_for_source};
 
 #[cfg(test)]
 mod tests {
@@ -187,10 +187,12 @@ mod tests {
         let cached = rustcut_render::FrameProvider::fetch_frame(&mut async_dec, &test_asset, 0, 320, 180);
         assert!(cached.is_some(), "AsyncMediaDecoder should populate cache on background worker");
 
-        // 8. Verify 540p short-GOP editing proxy generation and cleanup
+        // 8. Verify 540p short-GOP editing proxy generation (stored alongside source) and cleanup
         let proxy_path = generate_edit_proxy(&src_video).expect("generate_edit_proxy");
         assert!(proxy_path.exists());
+        assert_eq!(proxy_path.parent(), Some(tmp.join(".rustcut_proxies").as_path()));
         let _ = std::fs::remove_file(&proxy_path);
+        let _ = std::fs::remove_dir(tmp.join(".rustcut_proxies"));
 
         // 9. Cleanup temporary /tmp files
         let _ = std::fs::remove_file(&src_video);

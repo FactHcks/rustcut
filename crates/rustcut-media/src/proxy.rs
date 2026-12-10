@@ -6,11 +6,15 @@ use std::process::Command;
 use crate::exporter::ffmpeg_has_encoder;
 use crate::probe::MediaError;
 
-/// Generates a lightweight, instant-scrubbing 540p short-GOP (`-g 15`, keyframe every 0.5s)
-/// editing proxy for huge multi-GB video files so timeline scrubbing and playback stay locked at 60fps.
+/// Generates a lightweight, instant-scrubbing 540p short-GOP (`-g 30`) editing proxy
+/// for huge multi-GB video files so timeline scrubbing and playback stay locked at 60fps.
 ///
-/// - Uses `h264_nvenc` (GPU hardware transcode, 10x–20x realtime) with automatic `libx264 ultrafast` fallback.
-/// - Reuses an already-generated cached proxy if present on disk.
+/// - Stores proxies alongside the source file in `<source_dir>/.rustcut_proxies/` whenever
+///   writable so clips on a large secondary drive never fill up a smaller OS root partition.
+///   Can be overridden via `RUSTCUT_PROXY_DIR`.
+/// - Uses `h264_nvenc` (GPU hardware transcode, 10x–20x realtime) with automatic `libx264 ultrafast`
+///   fallback (except on out-of-disk-space errors).
+/// - Cleans up partial `.tmp.mp4` files automatically if encoding fails.
 /// - Final MP4 export always renders from the original full-resolution source file.
 pub fn generate_edit_proxy(source_path: impl AsRef<Path>) -> Result<PathBuf, MediaError> {
     let source = source_path.as_ref();
@@ -21,7 +25,7 @@ pub fn generate_edit_proxy(source_path: impl AsRef<Path>) -> Result<PathBuf, Med
     meta.len().hash(&mut hasher);
     let key = hasher.finish();
 
-    let proxy_dir = proxy_cache_dir();
+    let proxy_dir = proxy_dir_for_source(source);
     std::fs::create_dir_all(&proxy_dir)?;
     let out_path = proxy_dir.join(format!("proxy_{key:016x}.mp4"));
 
@@ -42,23 +46,33 @@ pub fn generate_edit_proxy(source_path: impl AsRef<Path>) -> Result<PathBuf, Med
             "-vf",
             "scale=-2:540:flags=fast_bilinear",
             "-g",
-            "15",
+            "30",
             "-keyint_min",
-            "15",
+            "30",
             "-bf",
             "0",
             "-an",
         ]);
         if nvenc {
-            cmd.args(["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "constqp", "-qp", "26"]);
+            cmd.args(["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "constqp", "-qp", "29"]);
         } else {
-            cmd.args(["-c:v", "libx264", "-preset", "ultrafast", "-tune", "fastdecode", "-crf", "28"]);
+            cmd.args([
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-tune",
+                "fastdecode",
+                "-crf",
+                "30",
+            ]);
         }
         cmd.args(["-pix_fmt", "yuv420p", "-movflags", "+faststart"])
             .arg(&tmp_path);
 
         let out = cmd.output()?;
         if !out.status.success() {
+            let _ = std::fs::remove_file(&tmp_path);
             return Err(MediaError::FfmpegFailed(
                 String::from_utf8_lossy(&out.stderr).into_owned(),
             ));
@@ -66,14 +80,52 @@ pub fn generate_edit_proxy(source_path: impl AsRef<Path>) -> Result<PathBuf, Med
         Ok(())
     };
 
-    if use_nvenc {
-        run(true).or_else(|_| run(false))?;
+    let result = if use_nvenc {
+        match run(true) {
+            Ok(()) => Ok(()),
+            Err(MediaError::FfmpegFailed(msg))
+                if msg.to_ascii_lowercase().contains("no space left on device") =>
+            {
+                Err(MediaError::FfmpegFailed(msg))
+            }
+            Err(_) => run(false),
+        }
     } else {
-        run(false)?;
+        run(false)
+    };
+
+    if let Err(err) = result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
     }
 
-    std::fs::rename(&tmp_path, &out_path)?;
+    if let Err(err) = std::fs::rename(&tmp_path, &out_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
     Ok(out_path)
+}
+
+/// Resolves the proxy directory for a given source media file.
+/// Prefers `RUSTCUT_PROXY_DIR`, then `<source_dir>/.rustcut_proxies/` (keeping large proxies on
+/// the same drive as the source clip instead of filling the OS root partition), and finally
+/// falls back to `proxy_cache_dir()`.
+pub fn proxy_dir_for_source(source: &Path) -> PathBuf {
+    if let Ok(custom) = std::env::var("RUSTCUT_PROXY_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Some(parent) = source.parent() {
+        if !parent.as_os_str().is_empty() {
+            let sidecar = parent.join(".rustcut_proxies");
+            if std::fs::create_dir_all(&sidecar).is_ok() {
+                return sidecar;
+            }
+        }
+    }
+    proxy_cache_dir()
 }
 
 pub fn proxy_cache_dir() -> PathBuf {
