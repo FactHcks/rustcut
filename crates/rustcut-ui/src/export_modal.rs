@@ -6,9 +6,7 @@ use rustcut_core::{
     import_capcut_draft_file, load_project, save_project, us_to_secs, AspectRatio, ProjectFormat,
     ResolutionTier,
 };
-use rustcut_media::{
-    export_project, extract_waveform_peaks_with_duration, probe_media, MediaDecoder, VideoCodec,
-};
+use rustcut_media::{export_project, normalize_user_path, MediaDecoder, VideoCodec};
 use rustcut_render::RenderEngine;
 
 use crate::state::EditorState;
@@ -248,69 +246,41 @@ fn draw_import_media_modal(ctx: &egui::Context, state: &mut EditorState) {
     egui::Window::new("Import Media File")
         .open(&mut open)
         .collapsible(false)
-        .default_width(400.0)
+        .default_width(430.0)
         .show(ctx, |ui| {
-            ui.label("Enter path to a local video, audio, or image file:");
-            ui.add(
-                egui::TextEdit::singleline(&mut state.import_path_buf)
-                    .hint_text("/path/to/clip.mp4")
-                    .desired_width(f32::INFINITY),
-            );
-            ui.add_space(6.0);
+            ui.label("Browse or paste a path to any video, audio (MP3/WAV/FLAC/M4A), or image:");
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.import_path_buf)
+                        .hint_text("/path/to/song.mp3 or clip.mp4")
+                        .desired_width(ui.available_width() - 82.0),
+                );
+                if ui.button("Browse…").clicked() {
+                    state.open_native_media_picker();
+                    close_after = true;
+                }
+            });
+            if let Some(err) = &state.import_error_message {
+                ui.add_space(4.0);
+                ui.label(RichText::new(err).size(11.0).color(crate::theme::ACCENT_CORAL));
+            }
+            ui.add_space(8.0);
             if ui
                 .add(
-                    egui::Button::new(RichText::new("Probe & Import").color(Color32::BLACK))
+                    egui::Button::new(RichText::new("Import Path").color(Color32::BLACK))
                         .fill(ACCENT_CYAN),
                 )
                 .clicked()
             {
-                let path = PathBuf::from(state.import_path_buf.trim());
-                match probe_media(&path) {
-                    Ok(asset) => {
-                        let name = asset.name.clone();
-                        let media_id = asset.id;
-                        let has_audio = asset.has_audio;
-                        let dur_us = asset.duration_us;
-                        let size_bytes = asset.file_size_bytes;
-
-                        state.history.execute(
-                            format!("Import Media: {name}"),
-                            &mut state.project,
-                            |p| {
-                                p.import_media(asset);
-                                true
-                            },
-                        );
-
-                        // Extract audio waveform asynchronously in bounded 64 KB chunks so 13+ GB clips import instantly!
-                        if has_audio {
-                            let wf_queue = Arc::clone(&state.bg_waveforms);
-                            let wf_path = path.clone();
-                            std::thread::spawn(move || {
-                                if let Ok(peaks) = extract_waveform_peaks_with_duration(
-                                    &wf_path,
-                                    256,
-                                    Some(dur_us),
-                                ) {
-                                    if let Ok(mut q) = wf_queue.lock() {
-                                        q.push((media_id, peaks));
-                                    }
-                                }
-                            });
-                        }
-
-                        if size_bytes >= 500 * 1024 * 1024 {
-                            let gb = size_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-                            state.status_message = format!(
-                                "Imported {name} ({gb:.1} GB) — click 'Proxy' in Media Pool for instant scrubbing"
-                            );
-                        } else {
-                            state.status_message = format!("Imported {name}");
-                        }
-                        state.mark_modified();
+                let path = normalize_user_path(&state.import_path_buf);
+                match state.import_media_path(path) {
+                    Ok(_) => {
+                        state.import_error_message = None;
                         close_after = true;
                     }
                     Err(e) => {
+                        state.import_error_message = Some(e.clone());
                         state.status_message = format!("Import error: {e}");
                     }
                 }

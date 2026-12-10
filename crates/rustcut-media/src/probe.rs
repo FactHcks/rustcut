@@ -32,12 +32,20 @@ struct FfprobeFormat {
     duration: Option<String>,
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct FfprobeDisposition {
+    #[serde(default)]
+    attached_pic: i32,
+}
+
 #[derive(Debug, Deserialize)]
 struct FfprobeStream {
     #[serde(default)]
     codec_type: Option<String>,
     #[serde(default)]
     codec_name: Option<String>,
+    #[serde(default)]
+    disposition: Option<FfprobeDisposition>,
     #[serde(default)]
     width: Option<u32>,
     #[serde(default)]
@@ -54,8 +62,57 @@ struct FfprobeStream {
     channels: Option<u16>,
 }
 
+/// Cleans up user-pasted file paths (strips quotes, decodes `file://` URLs, expands `~/`).
+pub fn normalize_user_path(raw: &str) -> std::path::PathBuf {
+    let mut s = raw.trim().to_string();
+    if (s.starts_with('\'') && s.ends_with('\'')) || (s.starts_with('"') && s.ends_with('"')) {
+        if s.len() >= 2 {
+            s = s[1..s.len() - 1].to_string();
+        }
+    }
+    if let Some(stripped) = s.strip_prefix("file://") {
+        s = percent_decode(stripped);
+    }
+    if let Some(rest) = s.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return std::path::PathBuf::from(home).join(rest);
+        }
+    }
+    std::path::PathBuf::from(s)
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_audio_extension(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp3" | "wav" | "flac" | "ogg" | "opus" | "m4a" | "aac" | "wma" | "aiff" | "aif" | "alac"
+    )
+}
+
 /// Probes a media file via `ffprobe` (fast metadata-only read, < 50ms even on 13+ GB files)
-/// and builds a populated `MediaAsset`.
+/// and builds a populated `MediaAsset`. Properly ignores MP3/M4A embedded album cover art!
 pub fn probe_media(path: impl AsRef<Path>) -> Result<MediaAsset, MediaError> {
     let path = path.as_ref();
     let file_size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
@@ -79,10 +136,15 @@ pub fn probe_media(path: impl AsRef<Path>) -> Result<MediaAsset, MediaError> {
     }
 
     let parsed: FfprobeOutput = serde_json::from_slice(&out.stdout)?;
-    let video_stream = parsed
-        .streams
-        .iter()
-        .find(|s| s.codec_type.as_deref() == Some("video"));
+    let audio_ext = is_audio_extension(path);
+    let video_stream = if audio_ext {
+        None
+    } else {
+        parsed.streams.iter().find(|s| {
+            s.codec_type.as_deref() == Some("video")
+                && s.disposition.as_ref().map_or(true, |d| d.attached_pic == 0)
+        })
+    };
     let audio_stream = parsed
         .streams
         .iter()

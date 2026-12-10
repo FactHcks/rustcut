@@ -52,7 +52,12 @@ pub fn draw_top_bar(ui: &mut Ui, state: &mut EditorState) {
             ui.close();
         }
         ui.separator();
-        if ui.button("Import Media File…").clicked() {
+        if ui.button("Import Media Files…").clicked() {
+            state.open_native_media_picker();
+            ui.close();
+        }
+        if ui.button("Import by Path…").clicked() {
+            state.import_error_message = None;
             state.show_import_modal = true;
             ui.close();
         }

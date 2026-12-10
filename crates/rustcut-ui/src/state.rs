@@ -6,7 +6,10 @@ use rustcut_core::{
     CaptionAnimationStyle, ClipId, ColorGrade, CommandHistory, MediaId, Project, TimeUs,
     TransitionCategory, TransitionId, TransitionKind, VfxKind,
 };
-use rustcut_media::{AsyncMediaDecoder, ExportSettings};
+use rustcut_media::{
+    extract_waveform_peaks_with_duration, probe_media, AsyncMediaDecoder, ExportSettings,
+    TimelineAudioPlayer,
+};
 use rustcut_render::RenderEngine;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,6 +177,7 @@ pub struct EditorState {
     // Modals & Inputs
     pub show_import_modal: bool,
     pub import_path_buf: String,
+    pub import_error_message: Option<String>,
     pub show_capcut_modal: bool,
     pub capcut_path_buf: String,
     pub show_project_io_modal: bool,
@@ -191,10 +195,13 @@ pub struct EditorState {
     // LUT quick input
     pub lut_path_input: String,
 
-    // GPU Render & Non-Blocking Background Media Decode / Import / Proxy
+    // GPU Render, Real-Time Preview Audio & Non-Blocking Background Media Decode
     pub render_engine: Option<RenderEngine>,
     pub gpu_label: String,
     pub media_decoder: AsyncMediaDecoder,
+    pub audio_player: TimelineAudioPlayer,
+    pub master_volume: f32,
+    pub master_muted: bool,
     pub bg_waveforms: Arc<Mutex<Vec<(MediaId, Vec<f32>)>>>,
     pub bg_proxies: Arc<Mutex<Vec<(MediaId, Result<PathBuf, String>)>>>,
     pub proxy_jobs_in_progress: HashSet<MediaId>,
@@ -258,6 +265,7 @@ impl EditorState {
             rgb_histogram: ([0.0; 64], [0.0; 64], [0.0; 64]),
             show_import_modal: false,
             import_path_buf: String::new(),
+            import_error_message: None,
             show_capcut_modal: false,
             capcut_path_buf: String::new(),
             show_project_io_modal: false,
@@ -274,6 +282,9 @@ impl EditorState {
             render_engine,
             gpu_label,
             media_decoder: AsyncMediaDecoder::default(),
+            audio_player: TimelineAudioPlayer::new(),
+            master_volume: 1.0,
+            master_muted: false,
             bg_waveforms: Arc::new(Mutex::new(Vec::new())),
             bg_proxies: Arc::new(Mutex::new(Vec::new())),
             proxy_jobs_in_progress: HashSet::new(),
@@ -348,6 +359,131 @@ impl EditorState {
                 q.push((media_id, res));
             }
         });
+    }
+
+    /// Toggles preview playback and synchronizes real-time multi-track audio output.
+    pub fn toggle_play(&mut self) {
+        if self.is_playing {
+            self.pause_playback();
+        } else {
+            let max_t = self.project.timeline.duration_us();
+            if self.playhead_us >= max_t && max_t > 0 {
+                self.playhead_us = 0;
+            }
+            self.is_playing = true;
+            self.shuttle_speed = 1.0;
+            self.last_frame_time = None;
+            self.audio_player
+                .start(&self.project, self.playhead_us, self.shuttle_speed);
+        }
+    }
+
+    pub fn pause_playback(&mut self) {
+        self.is_playing = false;
+        self.shuttle_speed = 1.0;
+        self.last_frame_time = None;
+        self.audio_player.stop();
+    }
+
+    pub fn set_shuttle(&mut self, speed: f32) {
+        self.is_playing = true;
+        self.shuttle_speed = speed;
+        self.last_frame_time = None;
+        self.audio_player
+            .start(&self.project, self.playhead_us, self.shuttle_speed);
+    }
+
+    pub fn seek_to(&mut self, time_us: TimeUs) {
+        let max_t = self.project.timeline.duration_us().max(0);
+        self.playhead_us = time_us.clamp(0, max_t);
+        self.preview_dirty = true;
+        if self.is_playing {
+            self.audio_player
+                .start(&self.project, self.playhead_us, self.shuttle_speed);
+        }
+    }
+
+    pub fn sync_audio_if_playing(&mut self) {
+        if self.is_playing {
+            self.audio_player
+                .start(&self.project, self.playhead_us, self.shuttle_speed);
+        }
+    }
+
+    /// Imports any video, audio (MP3/WAV/FLAC/M4A/OGG), or image file non-blockingly.
+    pub fn import_media_path(&mut self, path: PathBuf) -> Result<String, String> {
+        if !path.exists() {
+            return Err(format!("File not found: {}", path.display()));
+        }
+        let asset = probe_media(&path).map_err(|e| format!("{e}"))?;
+        let name = asset.name.clone();
+        let media_id = asset.id;
+        let has_audio = asset.has_audio;
+        let dur_us = asset.duration_us;
+        let size_bytes = asset.file_size_bytes;
+
+        self.history
+            .execute(format!("Import Media: {name}"), &mut self.project, |p| {
+                p.import_media(asset);
+                true
+            });
+
+        if has_audio {
+            let wf_queue = Arc::clone(&self.bg_waveforms);
+            let wf_path = path.clone();
+            std::thread::spawn(move || {
+                if let Ok(peaks) =
+                    extract_waveform_peaks_with_duration(&wf_path, 256, Some(dur_us))
+                {
+                    if let Ok(mut q) = wf_queue.lock() {
+                        q.push((media_id, peaks));
+                    }
+                }
+            });
+        }
+
+        let msg = if size_bytes >= 500 * 1024 * 1024 {
+            let gb = size_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+            format!(
+                "Imported {name} ({gb:.1} GB) — click 'Proxy' in Media Pool for instant scrubbing"
+            )
+        } else {
+            format!("Imported {name}")
+        };
+        self.status_message = msg.clone();
+        self.mark_modified();
+        Ok(msg)
+    }
+
+    /// Opens the native OS multi-file picker dialog (KDE/XDG Portal on Linux, Explorer on Windows).
+    pub fn open_native_media_picker(&mut self) {
+        if let Some(files) = rfd::FileDialog::new()
+            .set_title("Import Video, Audio (MP3/WAV/FLAC), or Image")
+            .add_filter(
+                "Media Files",
+                &[
+                    "mp4", "mkv", "mov", "webm", "avi", "m4v", "mp3", "wav", "flac", "ogg", "opus",
+                    "m4a", "aac", "png", "jpg", "jpeg", "webp",
+                ],
+            )
+            .add_filter("Audio Files", &["mp3", "wav", "flac", "ogg", "opus", "m4a", "aac"])
+            .add_filter("Video Files", &["mp4", "mkv", "mov", "webm", "avi", "m4v"])
+            .pick_files()
+        {
+            let mut imported = 0usize;
+            let mut last_err = None;
+            for path in files {
+                match self.import_media_path(path) {
+                    Ok(_) => imported += 1,
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            if imported > 1 {
+                self.status_message = format!("Imported {imported} media files");
+            } else if let Some(err) = last_err {
+                self.status_message = format!("Import error: {err}");
+            }
+        }
     }
 
     pub fn mark_modified(&mut self) {

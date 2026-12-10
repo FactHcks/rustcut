@@ -1,16 +1,22 @@
+pub mod audio_playback;
 pub mod cache;
 pub mod decoder;
 pub mod exporter;
 pub mod probe;
 pub mod proxy;
 
+pub use audio_playback::{
+    build_audio_mix_command, collect_audio_slices, AudioClipSlice, TimelineAudioPlayer,
+    PLAYBACK_CHANNELS, PLAYBACK_SAMPLE_RATE,
+};
 pub use cache::{FrameCacheKey, LruFrameCache, DEFAULT_MAX_CACHE_BYTES};
 pub use decoder::{AsyncMediaDecoder, MediaDecoder};
 pub use exporter::{
     export_project, ffmpeg_has_encoder, ExportError, ExportProgress, ExportSettings, VideoCodec,
 };
 pub use probe::{
-    extract_waveform_peaks, extract_waveform_peaks_with_duration, probe_media, MediaError,
+    extract_waveform_peaks, extract_waveform_peaks_with_duration, normalize_user_path, probe_media,
+    MediaError,
 };
 pub use proxy::{generate_edit_proxy, proxy_cache_dir};
 
@@ -189,5 +195,113 @@ mod tests {
         // 9. Cleanup temporary /tmp files
         let _ = std::fs::remove_file(&src_video);
         let _ = std::fs::remove_file(&out_video);
+    }
+
+    #[test]
+    fn test_mp3_with_album_art_import_waveform_and_audio_preview_mix() {
+        let tmp = std::env::temp_dir();
+        let cover_png = tmp.join("rustcut_test_cover.png");
+        let mp3_path = tmp.join("rustcut_test_song_with_art.mp3");
+
+        // Create a dummy PNG cover image & embed it into a real MP3 file (the #1 MP3 import trap!)
+        let cover_gen = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=cyan:s=64x64:d=0.1",
+                "-frames:v",
+                "1",
+            ])
+            .arg(&cover_png)
+            .status()
+            .expect("generate cover png");
+        assert!(cover_gen.success());
+
+        let mp3_gen = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=523:duration=1.5",
+                "-i",
+            ])
+            .arg(&cover_png)
+            .args([
+                "-map",
+                "0:a",
+                "-map",
+                "1:v",
+                "-c:a",
+                "libmp3lame",
+                "-c:v",
+                "png",
+                "-disposition:v:0",
+                "attached_pic",
+            ])
+            .arg(&mp3_path)
+            .status()
+            .expect("generate mp3 with attached album art");
+        assert!(mp3_gen.success(), "ffmpeg failed generating mp3 with album art");
+
+        // 1. Path normalization test (quotes + file:// URL)
+        let quoted = format!("'{}'", mp3_path.display());
+        assert_eq!(normalize_user_path(&quoted), mp3_path);
+        let file_url = format!("file://{}", mp3_path.display());
+        assert_eq!(normalize_user_path(&file_url), mp3_path);
+
+        // 2. Probing MP3 with embedded album art MUST classify as MediaKind::Audio, NOT Image!
+        let asset = probe_media(&mp3_path).expect("probe mp3 with album art");
+        assert_eq!(asset.kind, rustcut_core::MediaKind::Audio);
+        assert!(asset.has_audio);
+        assert!(
+            asset.duration_us >= 1_200_000 && asset.duration_us <= 2_000_000,
+            "MP3 duration should be ~1.5s, got {}",
+            asset.duration_us
+        );
+
+        // 3. Waveform extraction on MP3 returns non-zero peaks
+        let peaks = extract_waveform_peaks_with_duration(&mp3_path, 64, Some(asset.duration_us))
+            .expect("mp3 waveform");
+        assert_eq!(peaks.len(), 64);
+        assert!(peaks.iter().any(|&p| p > 0.08));
+
+        // 4. Multi-track preview audio mixer produces real non-silent stereo f32le PCM from MP3
+        let mut project = Project::new("MP3 Audio Test");
+        let mid = project.import_media(asset);
+        let audio_tid = project
+            .timeline
+            .tracks
+            .iter()
+            .find(|t| t.kind == rustcut_core::TrackKind::Audio)
+            .unwrap()
+            .id;
+        project
+            .timeline
+            .add_clip(audio_tid, Clip::new_audio("Song", Some(mid), 0, 1_500_000));
+
+        let slices = collect_audio_slices(&project, 0, 1.0);
+        assert_eq!(slices.len(), 1);
+        let out = build_audio_mix_command(&slices)
+            .output()
+            .expect("run ffmpeg stereo preview mix");
+        assert!(out.status.success(), "ffmpeg stereo audio mix failed");
+        assert!(out.stdout.len() > 48_000 * 4, "Expected stereo PCM output");
+        let has_signal = out
+            .stdout
+            .chunks_exact(4)
+            .take(8000)
+            .any(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]).abs() > 0.05);
+        assert!(has_signal, "Mixed MP3 PCM should contain audible signal");
+
+        // Cleanup temporary /tmp files
+        let _ = std::fs::remove_file(&cover_png);
+        let _ = std::fs::remove_file(&mp3_path);
     }
 }

@@ -31,40 +31,34 @@ impl RustCutApp {
 
         ctx.input(|i| {
             if i.key_pressed(Key::Space) {
-                self.state.is_playing = !self.state.is_playing;
-                self.state.shuttle_speed = 1.0;
-                self.state.last_frame_time = None;
+                self.state.toggle_play();
             }
             if i.key_pressed(Key::J) {
-                self.state.is_playing = true;
-                self.state.shuttle_speed = if self.state.shuttle_speed < 0.0 {
+                let next_spd = if self.state.is_playing && self.state.shuttle_speed < 0.0 {
                     (self.state.shuttle_speed * 2.0).max(-4.0)
                 } else {
                     -1.0
                 };
+                self.state.set_shuttle(next_spd);
             }
             if i.key_pressed(Key::K) {
-                self.state.is_playing = false;
-                self.state.shuttle_speed = 1.0;
+                self.state.pause_playback();
             }
             if i.key_pressed(Key::L) {
-                self.state.is_playing = true;
-                self.state.shuttle_speed = if self.state.shuttle_speed > 0.0 && self.state.is_playing
-                {
+                let next_spd = if self.state.is_playing && self.state.shuttle_speed > 0.0 {
                     (self.state.shuttle_speed * 2.0).min(4.0)
                 } else {
                     1.0
                 };
+                self.state.set_shuttle(next_spd);
             }
             if i.key_pressed(Key::ArrowLeft) {
-                self.state.playhead_us = (self.state.playhead_us - frame_us).max(0);
-                self.state.is_playing = false;
-                self.state.preview_dirty = true;
+                self.state.pause_playback();
+                self.state.seek_to((self.state.playhead_us - frame_us).max(0));
             }
             if i.key_pressed(Key::ArrowRight) {
-                self.state.playhead_us = (self.state.playhead_us + frame_us).min(max_t);
-                self.state.is_playing = false;
-                self.state.preview_dirty = true;
+                self.state.pause_playback();
+                self.state.seek_to((self.state.playhead_us + frame_us).min(max_t));
             }
             if i.modifiers.matches_logically(Modifiers::COMMAND) && i.key_pressed(Key::B) {
                 self.state.split_at_playhead();
@@ -117,10 +111,10 @@ impl RustCutApp {
             let next = self.state.playhead_us + secs_to_us(dt);
             if next >= max_t {
                 self.state.playhead_us = max_t;
-                self.state.is_playing = false;
+                self.state.pause_playback();
             } else if next <= 0 {
                 self.state.playhead_us = 0;
-                self.state.is_playing = false;
+                self.state.pause_playback();
             } else {
                 self.state.playhead_us = next;
             }
@@ -209,6 +203,51 @@ impl eframe::App for RustCutApp {
 
         draw_modals(&ctx, &mut self.state);
         draw_drag_ghost(&ctx, &self.state);
+        handle_os_file_drop(&ctx, &mut self.state);
+    }
+}
+
+/// Handles OS-level drag-and-drop of MP3 / WAV / MP4 / MKV / PNG files straight onto RustCut.
+fn handle_os_file_drop(ctx: &egui::Context, state: &mut EditorState) {
+    let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+    if hovering {
+        let screen = ctx.content_rect();
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::unique("rustcut_os_drop_overlay"),
+        ));
+        painter.rect_filled(
+            screen,
+            0.0,
+            egui::Color32::from_rgba_unmultiplied(0x0B, 0x12, 0x16, 185),
+        );
+        painter.rect_stroke(
+            screen.shrink(16.0),
+            12.0,
+            Stroke::new(2.0, crate::theme::ACCENT_CYAN),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            screen.center(),
+            egui::Align2::CENTER_CENTER,
+            "Drop Video, Audio (MP3 / WAV / FLAC), or Image files to import",
+            egui::FontId::proportional(18.0),
+            crate::theme::ACCENT_CYAN,
+        );
+    }
+
+    let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+    if !dropped.is_empty() {
+        let mut count = 0usize;
+        for file in dropped {
+            let path = file.path().to_path_buf();
+            if state.import_media_path(path).is_ok() {
+                count += 1;
+            }
+        }
+        if count > 1 {
+            state.status_message = format!("Imported {count} dropped files");
+        }
     }
 }
 

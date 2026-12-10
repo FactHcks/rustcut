@@ -63,7 +63,8 @@ jobs:
             libxcb-render0-dev \
             libxcb-shape0-dev \
             libxcb-xfixes0-dev \
-            libgl1-mesa-dev
+            libgl1-mesa-dev \
+            libasound2-dev
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -144,11 +145,11 @@ jobs:
             ## RustCut ${{ steps.meta.outputs.tag }} — Native Rust Nonlinear Video Editor
 
             ### Highlights
-            - **Redesigned CapCut / DaVinci Studio UI** (`eframe 0.38` / `egui 0.38`): Deep layered dark surfaces, custom vector Painter icons, vertical left icon rail, procedural animated transition/VFX preview thumbnails, floating pill transport bar, collapsible inspector cards with pill scrubbers & reset dots, edge trim handles, and crisp DAW audio waveform bars
-            - **Multi-GB / 13 GB+ Clip Performance Engine**: 100% non-blocking background `AsyncMediaDecoder` with persistent streaming `ffmpeg` pipe, latest-wins scrub coalescing, 6-frame lookahead prefetch, 64 KB constant-RAM background waveform streaming, and 1-click 540p short-GOP NVENC editing proxies
-            - **60 GPU WGSL Transitions across 8 Categories** (`wgpu 31` Vulkan on Linux; Vulkan + DX12 on Windows) + **GPU Clip Masks** (7 shapes with feather & invert), **12 GPU VFX Shaders**, 13-parameter Color Grading + `.cube` 3D LUTs, and anti-aliased TrueType title rendering
-            - **Hardware-Accelerated Export** (`h264_nvenc` / `hevc_nvenc` with automatic `libx264` fallback) and 1-click platform presets (TikTok/Reels, YouTube 4K/1080p, IG Feed)
-            - **CapCut `draft_content.json` Importer**, Freeze Frame, Reverse Playback, Velocity Ramps, Timeline Markers, Live RGB Scopes HUD, and `.rustcut` JSON/MessagePack project files
+            - **Real-Time Multi-Track Preview Audio Playback**: Live 48 kHz stereo preview audio (`tinyaudio` PipeWire/PulseAudio/ALSA on Linux; DirectSound/WASAPI on Windows) mixing all unmuted video & audio tracks with volume, pan, mute, fades, speed, and master transport volume control
+            - **Full MP3 / Audio Import + Native OS File Picker & Drag-and-Drop**: Fixed MP3 album-cover art (`attached_pic`) misclassification, added native OS multi-file picker (`rfd`), direct OS drag-and-drop onto the RustCut window, and quote/`file://`/`~/` path normalization
+            - **Multi-GB / 13 GB+ Clip Performance Engine**: Non-blocking background `AsyncMediaDecoder` with persistent streaming `ffmpeg` pipe, latest-wins scrub coalescing, 6-frame lookahead prefetch, 64 KB streaming waveforms, and 1-click 540p short-GOP NVENC editing proxies
+            - **Redesigned CapCut / DaVinci Studio UI** (`eframe 0.38` / `egui 0.38`): Custom vector Painter icons, vertical icon rail, procedural animated transition/VFX thumbnails, floating pill transport bar, collapsible inspector cards with pill scrubbers, edge trim handles, and crisp DAW waveforms
+            - **60 GPU WGSL Transitions across 8 Categories** (`wgpu 31`), **GPU Clip Masks**, **12 GPU VFX Shaders**, 13-parameter Color Grading + `.cube` 3D LUTs, TrueType titles, and hardware-accelerated NVENC / `libx264` MP4 export
 
             ### Downloads
             - **Linux (`x86_64`)**: `rustcut-${{ steps.meta.outputs.tag }}-linux-x86_64.tar.gz` (requires Vulkan + `ffmpeg`/`ffprobe` in PATH)

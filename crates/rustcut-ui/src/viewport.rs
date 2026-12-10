@@ -120,7 +120,7 @@ pub fn draw_viewport_panel(ui: &mut Ui, state: &mut EditorState) {
 }
 
 fn draw_floating_transport_bar(ui: &mut Ui, state: &mut EditorState, zone: Rect) {
-    let pill_w = (zone.width() - 24.0).clamp(380.0, 620.0);
+    let pill_w = (zone.width() - 16.0).clamp(440.0, 720.0);
     let pill_h = 34.0;
     let pill_rect = Rect::from_center_size(zone.center(), Vec2::new(pill_w, pill_h));
 
@@ -165,13 +165,11 @@ fn draw_floating_transport_bar(ui: &mut Ui, state: &mut EditorState, zone: Rect)
     let frame_us = frame_duration_us(state.project.timeline.fps);
 
     if icon_only_button(&mut ctl_ui, IconKind::SkipStart, 24.0, false, ACCENT_CYAN, "Jump to Start").clicked() {
-        state.playhead_us = 0;
-        state.preview_dirty = true;
+        state.seek_to(0);
     }
     if icon_only_button(&mut ctl_ui, IconKind::StepBack, 24.0, false, ACCENT_CYAN, "Previous Frame (Left)").clicked() {
-        state.playhead_us = (state.playhead_us - frame_us).max(0);
-        state.is_playing = false;
-        state.preview_dirty = true;
+        state.pause_playback();
+        state.seek_to((state.playhead_us - frame_us).max(0));
     }
 
     // Prominent circular Play / Pause button
@@ -197,16 +195,13 @@ fn draw_floating_transport_bar(ui: &mut Ui, state: &mut EditorState, zone: Rect)
         .on_hover_text("Play / Pause (Space)  •  J / K / L Shuttle")
         .clicked()
     {
-        state.is_playing = !state.is_playing;
-        state.shuttle_speed = 1.0;
-        state.last_frame_time = None;
+        state.toggle_play();
     }
 
     if icon_only_button(&mut ctl_ui, IconKind::StepForward, 24.0, false, ACCENT_CYAN, "Next Frame (Right)").clicked() {
+        state.pause_playback();
         let max_t = state.project.timeline.duration_us();
-        state.playhead_us = (state.playhead_us + frame_us).min(max_t);
-        state.is_playing = false;
-        state.preview_dirty = true;
+        state.seek_to((state.playhead_us + frame_us).min(max_t));
     }
 
     if state.is_playing && (state.shuttle_speed - 1.0).abs() > 0.05 {
@@ -218,9 +213,9 @@ fn draw_floating_transport_bar(ui: &mut Ui, state: &mut EditorState, zone: Rect)
         );
     }
 
-    // 3. Right inside pill: Zoom-to-Fit dropdown + Gizmo toggle + Scopes toggle
+    // 3. Right inside pill: Master Volume + Mute, Zoom-to-Fit, Gizmo, Scopes
     let right_rect = Rect::from_min_max(
-        Pos2::new(pill_rect.right() - 160.0, pill_rect.top()),
+        Pos2::new(pill_rect.right() - 245.0, pill_rect.top()),
         Pos2::new(pill_rect.right() - 10.0, pill_rect.bottom()),
     );
     let mut r_ui = ui.new_child(
@@ -258,13 +253,60 @@ fn draw_floating_transport_bar(ui: &mut Ui, state: &mut EditorState, zone: Rect)
     }
 
     egui::ComboBox::from_id_salt("viewport_zoom")
-        .width(54.0)
-        .selected_text(RichText::new(state.viewport_zoom.label()).size(11.0))
+        .width(50.0)
+        .selected_text(RichText::new(state.viewport_zoom.label()).size(10.5))
         .show_ui(&mut r_ui, |ui| {
             for z in ViewportZoom::ALL {
                 ui.selectable_value(&mut state.viewport_zoom, z, z.label());
             }
         });
+
+    // Sleek compact master volume pill slider
+    let (vr, vresp) = r_ui.allocate_exact_size(Vec2::new(52.0, 18.0), Sense::click_and_drag());
+    if vresp.clicked() || vresp.dragged() {
+        if let Some(pos) = vresp.interact_pointer_pos() {
+            let v = ((pos.x - vr.left()) / vr.width()).clamp(0.0, 1.0);
+            state.master_volume = v;
+            state.master_muted = v <= 0.005;
+            state.audio_player.set_master_volume(v);
+            state.audio_player.set_muted(state.master_muted);
+        }
+    }
+    let vy = vr.center().y;
+    let display_vol = if state.master_muted { 0.0 } else { state.master_volume };
+    r_ui.painter().rect_filled(
+        Rect::from_min_max(Pos2::new(vr.left(), vy - 2.0), Pos2::new(vr.right(), vy + 2.0)),
+        2.0,
+        BG_CARD,
+    );
+    r_ui.painter().rect_filled(
+        Rect::from_min_max(
+            Pos2::new(vr.left(), vy - 2.0),
+            Pos2::new(vr.left() + display_vol * vr.width(), vy + 2.0),
+        ),
+        2.0,
+        ACCENT_CYAN,
+    );
+    r_ui.painter().circle_filled(
+        Pos2::new(vr.left() + display_vol * vr.width(), vy),
+        4.0,
+        TEXT_PRIMARY,
+    );
+    let _ = vresp.on_hover_text(format!("Preview Volume: {:.0}%", display_vol * 100.0));
+
+    if icon_only_button(
+        &mut r_ui,
+        if state.master_muted { IconKind::SpeakerMuted } else { IconKind::Speaker },
+        22.0,
+        state.master_muted,
+        crate::theme::ACCENT_CORAL,
+        if state.master_muted { "Unmute Preview Audio" } else { "Mute Preview Audio" },
+    )
+    .clicked()
+    {
+        state.master_muted = !state.master_muted;
+        state.audio_player.set_muted(state.master_muted);
+    }
 }
 
 fn refresh_preview_texture(ctx: &egui::Context, state: &mut EditorState) {

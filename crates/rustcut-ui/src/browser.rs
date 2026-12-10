@@ -115,26 +115,40 @@ fn draw_media_tab(ui: &mut Ui, state: &mut EditorState, audio_only: bool) {
     draw_drawer_header(
         ui,
         if audio_only { "Audio Library" } else { "Media Pool" },
-        if audio_only { "WAV / MP3" } else { "MP4 / MOV / PNG" },
+        if audio_only { "MP3 / WAV / FLAC" } else { "Drop files or import" },
     );
 
     ui.horizontal(|ui| {
         if ui
             .add(
-                egui::Button::new(RichText::new("+ Import Media").size(11.5).color(Color32::BLACK))
+                egui::Button::new(RichText::new("+ Import").size(11.5).color(Color32::BLACK))
                     .fill(ACCENT_CYAN)
                     .corner_radius(6.0),
             )
+            .on_hover_text("Browse files (MP4, MKV, MP3, WAV, FLAC, PNG…)")
             .clicked()
         {
+            state.open_native_media_picker();
+        }
+        if ui
+            .add(
+                egui::Button::new(RichText::new("Path…").size(11.0))
+                    .fill(BG_CARD)
+                    .corner_radius(6.0),
+            )
+            .on_hover_text("Enter or paste a file path manually")
+            .clicked()
+        {
+            state.import_error_message = None;
             state.show_import_modal = true;
         }
         if ui
             .add(
-                egui::Button::new(RichText::new("CapCut Draft").size(11.5))
+                egui::Button::new(RichText::new("CapCut").size(11.0))
                     .fill(BG_CARD)
                     .corner_radius(6.0),
             )
+            .on_hover_text("Import CapCut draft_content.json")
             .clicked()
         {
             state.show_capcut_modal = true;
@@ -150,7 +164,7 @@ fn draw_media_tab(ui: &mut Ui, state: &mut EditorState, audio_only: bool) {
             if audio_only {
                 a.kind == MediaKind::Audio || a.has_audio
             } else {
-                a.kind != MediaKind::Audio
+                true // Show all imported media (Video, Image, and Audio/MP3) in Media Pool!
             }
         })
         .cloned()

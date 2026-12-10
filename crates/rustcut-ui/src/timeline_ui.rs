@@ -271,9 +271,8 @@ pub fn draw_timeline_panel(ui: &mut Ui, state: &mut EditorState) {
             if ruler_resp.clicked() || ruler_resp.dragged() {
                 if let Some(pos) = ruler_resp.interact_pointer_pos() {
                     let secs = ((pos.x - ruler_rect.left()) / px_per_sec).max(0.0) as f64;
-                    state.playhead_us = secs_to_us(secs);
-                    state.is_playing = false;
-                    state.preview_dirty = true;
+                    state.pause_playback();
+                    state.seek_to(secs_to_us(secs));
                 }
             }
 
@@ -326,8 +325,7 @@ pub fn draw_timeline_panel(ui: &mut Ui, state: &mut EditorState) {
                     .interact(flag_rect, ui.scope_id().with(("marker", idx)), Sense::click())
                     .on_hover_text(format!("Marker '{m_label}' — click to jump"));
                 if mresp.clicked() {
-                    state.playhead_us = *m_us;
-                    state.preview_dirty = true;
+                    state.seek_to(*m_us);
                 }
             }
 
@@ -393,6 +391,7 @@ pub fn draw_timeline_panel(ui: &mut Ui, state: &mut EditorState) {
                             .size(10.5)
                             .color(TEXT_PRIMARY),
                     );
+                    let mut sync_audio = false;
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 3.0;
                         let tr_mut = &mut state.project.timeline.tracks[t_idx];
@@ -408,6 +407,7 @@ pub fn draw_timeline_panel(ui: &mut Ui, state: &mut EditorState) {
                         {
                             tr_mut.muted = !tr_mut.muted;
                             state.preview_dirty = true;
+                            sync_audio = true;
                         }
                         if icon_only_button(
                             ui,
@@ -435,6 +435,9 @@ pub fn draw_timeline_panel(ui: &mut Ui, state: &mut EditorState) {
                             tr_mut.locked = !tr_mut.locked;
                         }
                     });
+                    if sync_audio {
+                        state.sync_audio_if_playing();
+                    }
                 });
 
                 // Track Lane Surface
